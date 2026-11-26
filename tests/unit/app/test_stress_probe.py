@@ -13,3 +13,6 @@ def test_memory_guard_stops_low_headroom_or_excess_rss(monkeypatch):
         stress_probe._guard(9000, 4000)
     with pytest.raises(RuntimeError, match="memory guard"):
         stress_probe._guard(4000, 1000)
+    monkeypatch.setattr(stress_probe, "_swap_used_mib", lambda: 600)
+    with pytest.raises(RuntimeError, match="swap growth"):
+        stress_probe._guard(4000, 4000, initial_swap_mib=300, max_swap_growth_mib=256)
