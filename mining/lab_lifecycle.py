@@ -257,11 +257,9 @@ def make_model_lifecycle_mixin(
         def _pair_features(self,left_attrs,right_attrs,left_article,right_article,
                            needed=None):
             """Project one ordered candidate pair into champion predicates."""
-            needed=set(needed) if needed is not None else None
+            needed=frozenset(needed) if needed is not None else None
             wants=lambda predicate: needed is None or predicate in needed
-            plan=_pair_feature_execution_plan(
-                None if needed is None else tuple(sorted(needed))
-            )
+            plan=_pair_feature_execution_plan(needed)
             attrs={}
             left_scope=left_attrs.get("history_size_bucket","unknown")
             right_scope=right_attrs.get("history_size_bucket","unknown")
