@@ -1828,8 +1828,9 @@ def _scorer_worker_command(args,port):
     command=[sys.executable,"-m","recommendation",
              "--host","127.0.0.1","--port",str(port),"--workers","1",
              "--max-train-cases",str(args.max_train_cases),
-             "--max-eval-impressions",str(args.max_eval_impressions),
              "--seed",str(args.seed)]
+    if args.max_eval_impressions is not None:
+        command.extend(("--max-eval-impressions",str(args.max_eval_impressions)))
     if args.workers>1 or args.serving_only:
         command.append("--serving-only")
     for option,value in (
@@ -1837,9 +1838,14 @@ def _scorer_worker_command(args,port):
         ("--config-file",args.config_file),
         ("--serving-model",args.serving_model),
         ("--text-embeddings",args.text_embeddings),
+        ("--training-behaviors",getattr(args,"training_behaviors",None)),
+        ("--evaluation-behaviors",getattr(args,"evaluation_behaviors",None)),
+        ("--max-eval-users",getattr(args,"max_eval_users",None)),
     ):
         if value:
             command.extend((option,str(value)))
+    if getattr(args,"eval_user_cohort","all")!="all":
+        command.extend(("--eval-user-cohort",args.eval_user_cohort))
     if args.fixture:
         command.append("--fixture")
     elif not args.replay_data and args.mind:
@@ -1890,8 +1896,27 @@ def main():
         "--text-embeddings",
         help="Optional provenanced article text-embedding NPZ sidecar",
     )
-    parser.add_argument("--max-train-cases",type=int,default=20000); parser.add_argument("--max-eval-impressions",type=int,default=500)
+    parser.add_argument("--training-behaviors",help="Official training behaviors.tsv or ZIP for chronological replay")
+    parser.add_argument("--evaluation-behaviors",help="Official evaluation behaviors.tsv or ZIP for chronological replay")
+    parser.add_argument("--max-eval-users",type=int,help="Bound complete evaluation-user sequences")
+    parser.add_argument("--eval-user-cohort",choices=("all","seen","unseen"),default="all")
+    parser.add_argument("--max-train-cases",type=int,default=20000)
+    parser.add_argument("--max-eval-impressions",type=int,default=None)
     parser.add_argument("--seed",type=int,default=7); args=parser.parse_args()
+    if args.evaluation_behaviors:
+        if (args.max_eval_impressions is not None or args.max_eval_users is None
+                or args.max_eval_users < 1):
+            parser.error("--evaluation-behaviors requires --max-eval-users and excludes --max-eval-impressions")
+    elif args.max_eval_impressions is None:
+        args.max_eval_impressions=500
+    if not args.evaluation_behaviors and (args.max_eval_users is not None or args.eval_user_cohort!="all"):
+        parser.error("evaluation user selection requires --evaluation-behaviors")
+    if args.max_train_cases < 1 or (args.max_eval_impressions is not None and args.max_eval_impressions < 1):
+        parser.error("case limits must be positive")
+    if (args.fixture or args.replay_data) and (args.training_behaviors or args.evaluation_behaviors):
+        parser.error("official behavior sources require --mind")
+    if not args.mind and (args.training_behaviors or args.evaluation_behaviors):
+        parser.error("official behavior sources require --mind")
     if args.workers<1:
         parser.error("--workers must be positive")
     if not (1<=args.port<=65535):
@@ -1941,7 +1966,11 @@ def main():
     elif args.mind and not args.fixture:
         data=load_mind(args.mind,max_train_cases=args.max_train_cases,
                        max_eval_impressions=args.max_eval_impressions,seed=args.seed,
-                       text_embedding_path=args.text_embeddings)
+                       text_embedding_path=args.text_embeddings,
+                       training_behaviors_path=args.training_behaviors,
+                       evaluation_behaviors_path=args.evaluation_behaviors,
+                       max_eval_users=args.max_eval_users,
+                       eval_user_cohort=args.eval_user_cohort)
         LAB=Lab(data=data,config=config,serving_model=serving_model,
                 serving_only=args.serving_only)
         print("Loaded:",json.dumps(LAB.dataset_info(),ensure_ascii=False))

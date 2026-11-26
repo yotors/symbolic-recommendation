@@ -68,9 +68,17 @@ Raw MIND-small replay:
 ```bash
 PeTTaChainer/.venv/bin/python -m recommendation \
   --mind recommendation/dataset/MIND_small_x1.zip \
+  --training-behaviors recommendation/dataset/MINDsmall_train.zip \
   --text-embeddings recommendation/dataset/MIND_small_x1.text-embeddings.npz \
   --max-train-cases 20000 --max-eval-impressions 500 --seed 7
 ```
+
+The optional official training behavior source restores timestamps for the
+RecZoo projection and enables chronological six-hour evidence. Without it,
+RecZoo uses its source order and backs the recent signal off to global counts.
+For repeated-user evaluation, add `--evaluation-behaviors` and
+`--max-eval-users`; omit `--max-eval-impressions` so complete user sequences
+are retained.
 
 EB-NeRD transfer replay:
 

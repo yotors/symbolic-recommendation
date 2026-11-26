@@ -61,6 +61,19 @@ def test_worker_command_preserves_immutable_model_and_dataset():
     assert "--mind" not in command
 
 
+def test_worker_command_preserves_chronological_sources():
+    args = SimpleNamespace(max_train_cases=20000, max_eval_impressions=None, seed=7,
+        replay_data=None, config_file=None, serving_model="model.json", text_embeddings=None,
+        training_behaviors="train.zip", evaluation_behaviors="dev.zip", max_eval_users=50,
+        eval_user_cohort="unseen", fixture=False, mind="mind.zip", workers=2, serving_only=False)
+    command = _scorer_worker_command(args, 7171)
+    assert command[command.index("--training-behaviors") + 1] == "train.zip"
+    assert command[command.index("--evaluation-behaviors") + 1] == "dev.zip"
+    assert command[command.index("--max-eval-users") + 1] == "50"
+    assert command[command.index("--eval-user-cohort") + 1] == "unseen"
+    assert "--max-eval-impressions" not in command
+
+
 def test_stable_shard_rejects_empty_pool():
     with pytest.raises(ValueError, match="workers must be positive"):
         stable_shard("user", 0)
