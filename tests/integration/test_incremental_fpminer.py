@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import unittest
 import uuid
+from pathlib import Path
 
 from recommendation.mining.incremental_fpminer import (
     IncrementalFpMinerCache,
@@ -33,8 +34,9 @@ class IncrementalFpMinerPeTTaIntegrationTest(unittest.TestCase):
 
     def setUp(self):
         self.petta = PeTTa()
-        self.petta.load_metta_file("recommendation/miner/helpers.metta")
-        self.petta.load_metta_file("recommendation/miner/fpMiner.metta")
+        miner = Path(__file__).resolve().parents[2] / "miner"
+        self.petta.load_metta_file(str(miner / "helpers.metta"))
+        self.petta.load_metta_file(str(miner / "fpMiner.metta"))
         self.space = f"&incremental_test_{uuid.uuid4().hex}"
         self.petta.process_metta_string(f"!(bind! {self.space} (new-space))")
         self.cache = IncrementalFpMinerCache(

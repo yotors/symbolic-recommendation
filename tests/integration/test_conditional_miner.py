@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import uuid
+from pathlib import Path
 
 from recommendation.mining.conditional_model import (
     ConditionalMiningConfig,
@@ -22,9 +23,10 @@ except (ImportError, OSError):
 class ConditionalMinerIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.petta = PeTTa()
-        self.petta.load_metta_file("recommendation/miner/helpers.metta")
-        self.petta.load_metta_file("recommendation/miner/fpMiner.metta")
-        self.petta.load_metta_file("recommendation/miner/conditionalMiner.metta")
+        miner = Path(__file__).resolve().parents[2] / "miner"
+        self.petta.load_metta_file(str(miner / "helpers.metta"))
+        self.petta.load_metta_file(str(miner / "fpMiner.metta"))
+        self.petta.load_metta_file(str(miner / "conditionalMiner.metta"))
         self.space = f"&conditional_test_{uuid.uuid4().hex}"
         self.petta.process_metta_string(f"!(bind! {self.space} (new-space))")
 
