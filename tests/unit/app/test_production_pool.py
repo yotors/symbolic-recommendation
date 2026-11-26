@@ -94,3 +94,41 @@ def test_session_route_expires_when_worker_restarts():
     worker.restarts+=1
     assert state.session_shard("session-1")==(0,True)
     assert state.session_shard("session-1")==(None,False)
+
+
+def test_main_passes_official_sources_to_mind_loader(monkeypatch):
+    from recommendation.app import server
+
+    captured = {}
+    class FakeLab:
+        def __init__(self, **kwargs):
+            captured["lab"] = kwargs
+        def dataset_info(self):
+            return {}
+        def close(self):
+            pass
+    class FakeHTTP:
+        def __init__(self, *args):
+            pass
+        def serve_forever(self):
+            pass
+        def server_close(self):
+            pass
+    def load(path, **kwargs):
+        captured["path"] = path
+        captured["load"] = kwargs
+        return {"events": []}
+    monkeypatch.setattr(server, "LAB", None)
+    monkeypatch.setattr(server, "Lab", FakeLab)
+    monkeypatch.setattr(server, "ProductionHTTPServer", FakeHTTP)
+    monkeypatch.setattr(server, "load_mind", load)
+    monkeypatch.setattr("sys.argv", ["recommendation", "--mind", "mind.zip",
+        "--training-behaviors", "train.zip", "--evaluation-behaviors", "dev.zip",
+        "--max-eval-users", "50", "--eval-user-cohort", "unseen"])
+    server.main()
+    assert captured["path"] == "mind.zip"
+    assert captured["load"]["training_behaviors_path"] == "train.zip"
+    assert captured["load"]["evaluation_behaviors_path"] == "dev.zip"
+    assert captured["load"]["max_eval_impressions"] is None
+    assert captured["load"]["max_eval_users"] == 50
+    assert captured["load"]["eval_user_cohort"] == "unseen"
