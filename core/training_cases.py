@@ -3,8 +3,21 @@
 This is an offline contract, not a Mindplex database reader. Source systems must
 supply actual displayed slates, pre-display snapshots and verified coverage.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+
+
+@dataclass(frozen=True)
+class OpenEvent:
+    occurred_at: datetime
+    recorded_at: datetime
+
+
+@dataclass(frozen=True)
+class Coverage:
+    start: datetime
+    end: datetime
+    certified_at: datetime
 
 
 @dataclass(frozen=True)
@@ -13,7 +26,8 @@ class Exposure:
     visible_at: datetime | None
     content_version: str | None = None
     content_captured_at: datetime | None = None
-    opens: tuple[datetime, ...] = ()
+    opens: tuple[OpenEvent, ...] = ()
+    visible_recorded_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -45,8 +59,7 @@ def _utc(value: datetime) -> datetime:
     return value
 
 
-def label_slate(slate: Slate, *, as_of: datetime,
-                coverage_from: datetime | None, coverage_through: datetime | None,
+def label_slate(slate: Slate, *, as_of: datetime, coverage: Coverage | None,
                 window: timedelta = timedelta(hours=24)) -> LabelledSlate:
     """Label visible cards; absent opens are negative only with certified coverage.
 
@@ -59,32 +72,35 @@ def label_slate(slate: Slate, *, as_of: datetime,
         raise ValueError("slate identity or pre-display snapshot is invalid")
     if window <= timedelta(0):
         raise ValueError("outcome window must be positive")
-    if (coverage_from is None) != (coverage_through is None):
-        raise ValueError("coverage must have both endpoints")
-    if coverage_from is not None:
-        coverage_from, coverage_through = _utc(coverage_from), _utc(coverage_through)
-        if coverage_from > coverage_through:
+    if coverage is not None:
+        start, end, certified = map(_utc, (coverage.start, coverage.end, coverage.certified_at))
+        if start > end or certified < end:
             raise ValueError("invalid coverage interval")
     ids = [item.post_id for item in slate.exposures]
     if any(not value for value in ids) or len(ids) != len(set(ids)):
         raise ValueError("slate post IDs must be present and unique")
     cases = []
     for item in slate.exposures:
-        if item.visible_at is None or not item.content_version or item.content_captured_at is None:
+        if (item.visible_at is None or item.visible_recorded_at is None
+                or not item.content_version or item.content_captured_at is None):
             cases.append(LabelledExposure(item.post_id, "unknown", None))
             continue
         visible = _utc(item.visible_at)
+        if _utc(item.visible_recorded_at) > cutoff:
+            cases.append(LabelledExposure(item.post_id, "unknown", None))
+            continue
         if _utc(item.content_captured_at) > displayed:
             raise ValueError("content snapshot must precede display")
         if visible < displayed or visible > cutoff:
             raise ValueError("visibility must occur between display and the cutoff")
         deadline = visible + window
-        opens = sorted(_utc(t) for t in item.opens)
-        first = next((t for t in opens if visible <= t < deadline and t <= cutoff), None)
+        opens = sorted((_utc(event.occurred_at), _utc(event.recorded_at)) for event in item.opens)
+        first = next((occurred for occurred, recorded in opens
+                      if visible <= occurred < deadline and occurred <= cutoff and recorded <= cutoff), None)
         if first is not None:
             cases.append(LabelledExposure(item.post_id, "opened", first))
-        elif (coverage_from is not None and coverage_from <= visible
-              and coverage_through >= deadline and cutoff >= deadline):
+        elif (coverage is not None and start <= visible and end >= deadline
+              and certified <= cutoff and cutoff >= deadline):
             cases.append(LabelledExposure(item.post_id, "not_opened", deadline))
         else:
             cases.append(LabelledExposure(item.post_id, "unknown", None))
@@ -100,8 +116,7 @@ def comparable_pairs(labelled: LabelledSlate) -> tuple[tuple[str, str], ...]:
 
 def chronological_split(slates: list[Slate], *, train_end: datetime,
                         calibration_end: datetime, test_end: datetime,
-                        coverage_from: datetime | None,
-                        coverage_through: datetime | None,
+                        coverage: Coverage | None,
                         window: timedelta = timedelta(hours=24)) -> dict[str, list[LabelledSlate]]:
     """Freeze each partition's labels at its end; later outcomes never leak back."""
     train_end, calibration_end, test_end = map(_utc, (train_end, calibration_end, test_end))
@@ -124,10 +139,9 @@ def chronological_split(slates: list[Slate], *, train_end: datetime,
             continue
         # An event visible after the split boundary is not usable in that split.
         visible = tuple(e if e.visible_at is None or _utc(e.visible_at) <= cutoff
-                        else Exposure(e.post_id, None, e.content_version,
-                                      e.content_captured_at, e.opens) for e in slate.exposures)
+                        else replace(e, visible_at=None) for e in slate.exposures)
         frozen = Slate(slate.slate_id, slate.user_id, slate.displayed_at,
                        slate.snapshot_at, slate.history, visible)
         output[partition].append(label_slate(frozen, as_of=cutoff,
-            coverage_from=coverage_from, coverage_through=coverage_through, window=window))
+            coverage=coverage, window=window))
     return output

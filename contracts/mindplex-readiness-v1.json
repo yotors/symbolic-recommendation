@@ -3,14 +3,14 @@
   "scope": "Pre-integration data requirements for offline mining and pairwise evaluation; not an implementation of a Mindplex reader.",
   "opportunity": {
     "required": ["slate_id", "user_or_session_id", "surface", "served_at", "ordered_candidate_ids", "displayed_content_versions", "pre_display_user_state_reference", "logging_policy_version"],
-    "per_candidate": ["post_id", "position", "visibility_event_id", "visible_at", "outcome_event_id", "outcome_type", "outcome_at"],
+    "per_candidate": ["post_id", "position", "visibility_event_id", "visible_at", "visibility_recorded_at", "outcome_event_id", "outcome_type", "outcome_at", "outcome_recorded_at"],
     "principles": ["Record the whole returned slate separately from actual visibility.", "Never infer a slate by grouping events with similar timestamps.", "Retain a versioned pre-display snapshot; do not reconstruct it from present-day facts."]
   },
   "outcome_policy": {
     "target": "open",
     "window": "24 hours from first confirmed visibility; configurable and versioned",
-    "positive": "A recorded open within the window, available by the split cutoff.",
-    "negative": "No open within the window only when delivery coverage is certified for the complete window and the window has matured.",
+    "positive": "An open within the window whose record was received by the split cutoff.",
+    "negative": "No open within the window only when delivery coverage for the complete window was certified by the split cutoff and the window has matured.",
     "unknown": "Not visible, missing pre-display snapshot, pending window, or incomplete outcome coverage.",
     "other_actions": "Keep like, dislike, save, share and completion separate; do not treat an unrecorded action as a negative."
   },
