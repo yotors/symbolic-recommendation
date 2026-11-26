@@ -869,27 +869,41 @@ def make_pairwise_ranking_mixin(
             family_totals={
                 family:[0.0]*count for family in active_families
             }
+            # Equivalent activation cases have identical proof margins. Reuse
+            # their contribution within this slate, while still applying every
+            # comparison in the original order to preserve floating-point sums.
+            edge_contributions={}
             for left,right,forward_case,reverse_case in comparisons:
                 forward_proofs=proof_map[forward_case]
                 reverse_proofs=proof_map[reverse_case]
-                forward_margins=self._proof_dependency_margins(
-                    forward_case,forward_proofs
-                )
-                reverse_margins=self._proof_dependency_margins(
-                    reverse_case,reverse_proofs
-                )
-                total=0.0
-                for dependency in sorted(
-                        set(forward_margins)|set(reverse_margins)):
-                    margin=(forward_margins.get(dependency,0.0)
-                            -reverse_margins.get(dependency,0.0))
-                    total+=margin
-                    family=dependency_families.get(
-                        dependency,"structured_symbolic"
+                edge=(forward_case,reverse_case)
+                contribution=edge_contributions.get(edge)
+                if contribution is None:
+                    forward_margins=self._proof_dependency_margins(
+                        forward_case,forward_proofs
                     )
-                    family_totals.setdefault(family,[0.0]*count)
-                    family_totals[family][left]+=margin
-                    family_totals[family][right]-=margin
+                    reverse_margins=self._proof_dependency_margins(
+                        reverse_case,reverse_proofs
+                    )
+                    total=0.0; family_margins=[]
+                    for dependency in sorted(
+                            set(forward_margins)|set(reverse_margins)):
+                        margin=(forward_margins.get(dependency,0.0)
+                                -reverse_margins.get(dependency,0.0))
+                        total+=margin
+                        family=dependency_families.get(
+                            dependency,"structured_symbolic"
+                        )
+                        family_margins.append((family,margin))
+                    contribution=(total,family_margins)
+                    edge_contributions[edge]=contribution
+                total,family_margins=contribution
+                for family,margin in family_margins:
+                    totals=family_totals.get(family)
+                    if totals is None:
+                        totals=family_totals[family]=[0.0]*count
+                    totals[left]+=margin
+                    totals[right]-=margin
                 pair_totals[left]+=total
                 pair_totals[right]-=total
                 comparison_counts[left]+=1

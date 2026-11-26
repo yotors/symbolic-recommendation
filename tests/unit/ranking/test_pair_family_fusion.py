@@ -137,6 +137,25 @@ class PairFamilyFusionTest(unittest.TestCase):
             [row["pairwise_rank_score"] for row in ranked],[1.0,0.5,0.0]
         )
 
+    def test_repeated_proof_cases_keep_every_comparison_and_same_scores(self):
+        rule=_rule("pair_mined_cluster_1", "pair_long_affinity")
+        positive=[_proof(rule["dependency_id"])]
+        repeated=([(0,1,"x","y"),(0,2,"x","y"),(1,2,"x","y")],[])
+        proofs={"x":positive,"y":[]}
+        reference_proofs={"ab":positive,"ba":[],"ac":positive,"ca":[],
+                          "bc":positive,"cb":[]}
+        lab=_bare_lab([rule])
+        calls=[]
+        original=lab._proof_dependency_margins
+        def instrument(case, proof):
+            calls.append(case)
+            return original(case, proof)
+        lab._proof_dependency_margins=instrument
+        actual=lab._pairwise_rank(_rows(),[],repeated,proofs)
+        expected=_bare_lab([rule])._pairwise_rank(_rows(),[],PLAN,reference_proofs)
+        self.assertEqual(actual,expected)
+        self.assertEqual(calls,["x","y"])
+
     def test_balanced_family_rank_is_reversal_symmetric(self):
         structured=_rule("pair_mined_cluster_1","pair_long_affinity")
         semantic=_rule(
