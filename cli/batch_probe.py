@@ -12,6 +12,7 @@ os.environ.setdefault("RECOMMENDATION_DISABLE_DEFAULT_LAB", "1")
 from ..app.batch_scoring import ScoringJob, score_batch, score_batch_shared
 from ..app.server import Lab
 from .replica_scaling_probe import _digest
+from .realtime_probe import ProcessTreeSampler, _latency_summary
 
 
 def main():
@@ -73,14 +74,19 @@ def main():
                              "_pair_channel_proof_cache", "_pair_margin_cache"):
                     getattr(lab, name).clear()
                 point, pair = lab._point_query_calls, lab._pair_query_calls
-                start = time.perf_counter()
-                result = []
-                batch_times = []
-                for offset in range(0, len(jobs), args.batch_size):
-                    tick = time.perf_counter()
-                    result.extend(function(lab, jobs[offset:offset + args.batch_size]))
-                    batch_times.append(time.perf_counter() - tick)
-                elapsed = time.perf_counter() - start
+                sampler = ProcessTreeSampler(os.getpid(), 0.25)
+                sampler.start()
+                try:
+                    start = time.perf_counter()
+                    result = []
+                    batch_times = []
+                    for offset in range(0, len(jobs), args.batch_size):
+                        tick = time.perf_counter()
+                        result.extend(function(lab, jobs[offset:offset + args.batch_size]))
+                        batch_times.append(time.perf_counter() - tick)
+                    elapsed = time.perf_counter() - start
+                finally:
+                    resources = sampler.stop()["summary"]
                 if any(row["error"] for row in result):
                     raise RuntimeError(f"scoring failed: {[r['error'] for r in result if r['error']]}")
                 if expected is None:
@@ -92,6 +98,8 @@ def main():
                 row = {"round": run + 1, "mode": mode, "elapsed_seconds": elapsed,
                        "jobs_per_second": len(jobs) / elapsed,
                        "batch_latency_seconds": batch_times,
+                       "batch_latency_ms": _latency_summary([t * 1000 for t in batch_times]),
+                       "process_tree_resources": resources,
                        "point_queries": lab._point_query_calls - point,
                        "pair_queries": lab._pair_query_calls - pair,
                        "complete_rows_and_proofs_match": True}
