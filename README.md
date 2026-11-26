@@ -29,15 +29,26 @@ bounded and preventing a corpus-sized request from entering the reasoner.
 
 ## Run
 
-Requirements: Python 3.10 environment from `PeTTaChainer/.venv`, working PeTTa
-and SWI-Prolog runtime, and files under `dataset/`.
+Requirements: Python 3.10 environment from `PeTTaChainer/.venv`, SWI-Prolog,
+the compatible PeTTa runtime below, and any dataset files used by the run.
 
 From the workspace containing `recommendation/`, `PeTTa/`, and
 `PeTTaChainer/`:
 
+Prepare a separate runtime copy once. The script checks the installed
+translator fingerprint and refuses unknown versions rather than patching them
+silently. It does not modify the PeTTa or PeTTaChainer installation.
+
 ```bash
-export PYTHONPATH=PeTTa/python:PeTTaChainer
+PeTTaChainer/.venv/bin/python recommendation/cli/prepare_petta_runtime.py \
+  PeTTaChainer/.venv/lib/python3.10/site-packages/petta/_runtime \
+  recommendation/runtime/petta
+export PETTA_PATH="$PWD/recommendation/runtime/petta"
+export PYTHONPATH=PeTTaChainer
 ```
+
+Use the installed `petta` package with `PETTA_PATH`: the separate
+`PeTTa/python` checkout may not have the translator required by PeTTaChainer.
 
 Fast deterministic demo:
 
@@ -73,7 +84,7 @@ PeTTaChainer/.venv/bin/python -m recommendation.adapters.ebnerd \
 Open <http://127.0.0.1:7070>. Browser supplies infinite proof-ranked feed,
 click/skip feedback, state inspection, mining controls, and replay benchmark.
 
-## Production startup
+## Isolated scorer startup
 
 Mine and compile one immutable model artifact outside the request path:
 
@@ -116,6 +127,12 @@ Candidate IDs must already exist in the loaded frozen corpus. Optional
 `contexts` are keyed by candidate ID. Duplicate IDs, unknown context keys,
 oversized slates, and requests exceeding the pair-comparison budget are
 rejected before proof materialization.
+
+For bounded in-process multi-user jobs, `app.batch_scoring.score_batch` returns
+one complete slate and its model version per `ScoringJob`. It is not a
+distributed job queue or a Mindplex database adapter. The offline case contract
+in `core.training_cases` and `core.miner_cases` retains pre-display context
+and excludes unknown outcomes before constructing miner events.
 
 `/health/live` reports process liveness. `/health/ready` succeeds only when all
 scorers have loaded and prewarmed every point and pair proof channel.
