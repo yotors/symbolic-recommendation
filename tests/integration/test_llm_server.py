@@ -21,7 +21,7 @@ class ChampionLLMTest(unittest.TestCase):
     def test_fixed_profile_uses_petta_conditional_mining(self):
         self.assertEqual(
             self.lab.config["pair_feature_profile"],
-            "llm_conditional_quantile",
+            "llm_conditional_quantile_causal_popularity",
         )
         search=self.lab.last_pair_mining["target_search"]
         self.assertEqual(search["kind"],"petta_conditional_seed_only")

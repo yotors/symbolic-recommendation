@@ -1904,7 +1904,7 @@ def make_benchmark_mixin(
             """Confirm one challenger on a chronological tail of training only."""
             from ..evaluation.training_gate import run_training_confirmation
             return run_training_confirmation(
-                self,config,context_features=CONTEXT_FEATURES,
+                self,config,context_features=self._context_features,
                 positive_actions=POSITIVE,
                 challenger_config_keys=CHALLENGER_CONFIG_KEYS,
             )
