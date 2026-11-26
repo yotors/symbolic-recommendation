@@ -1,6 +1,8 @@
 """Compare sequential and shared-proof batches on identical frozen MIND slates."""
 import argparse
 import gzip
+import importlib.util
+import inspect
 import json
 import os
 import random
@@ -26,8 +28,14 @@ def main():
     parser.add_argument("--slate-size", type=int, default=40)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--compare-topology", action="store_true")
+    parser.add_argument("--baseline-pairwise", type=Path)
+    parser.add_argument("--baseline-features", type=Path)
+    parser.add_argument("--warm-proofs", action="store_true")
+    parser.add_argument("--fresh-per-job", action="store_true")
     args = parser.parse_args()
-    if args.output.exists() or min(args.jobs, args.batch_size, args.rounds) < 1 or not 2 <= args.slate_size <= 40:
+    if (args.output.exists() or min(args.jobs, args.batch_size, args.rounds) < 1
+            or not 2 <= args.slate_size <= 40 or (args.fresh_per_job and args.batch_size != 1)
+            or (args.fresh_per_job and args.warm_proofs)):
         parser.error("invalid limits or output already exists")
     with gzip.open(args.data, "rt") as stream:
         data = json.load(stream)
@@ -49,7 +57,11 @@ def main():
     report = {"scope": "Single local scorer, frozen MIND jobs; no HTTP, DB, mining or network",
               "data_sha256": _digest(args.data), "model_sha256": _digest(args.model),
               "jobs": args.jobs, "batch_size": args.batch_size, "slate_size": args.slate_size,
-              "rounds": args.rounds, "seed": args.seed, "runs": []}
+              "rounds": args.rounds, "seed": args.seed, "warm_proofs": args.warm_proofs,
+              "fresh_per_job": args.fresh_per_job,
+              "baseline_pairwise_sha256": _digest(args.baseline_pairwise) if args.baseline_pairwise else None,
+              "baseline_features_sha256": _digest(args.baseline_features) if args.baseline_features else None,
+              "runs": []}
     try:
         score_batch(lab, [warmup])
         # Equalize loaded templates before either measured mode; each mode
@@ -58,21 +70,54 @@ def main():
         if any(row["error"] for row in warm):
             raise RuntimeError("warmup failed")
         expected = None
+        baseline_rank = None
+        current_rank = lab._pairwise_rank
+        if args.baseline_pairwise:
+            from ..app import server
+            spec = importlib.util.spec_from_file_location(
+                "recommendation.ranking.baseline_pairwise", args.baseline_pairwise)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            mixin = module.make_pairwise_ranking_mixin(
+                CONTEXT_FEATURES=server.CONTEXT_FEATURES,
+                DEFAULT_MAX_PROOF_CACHE_ENTRIES=server.DEFAULT_MAX_PROOF_CACHE_ENTRIES,
+                LIVE_NEGATIVE_FEATURE=server.LIVE_NEGATIVE_FEATURE,
+                LIVE_NEGATIVE_RULE_IDS=server.LIVE_NEGATIVE_RULE_IDS,
+                PAIR_CATEGORICAL_SIDE_PREDICATES=server.PAIR_CATEGORICAL_SIDE_PREDICATES,
+                PAIR_SIDE_PREDICATE_SWAP=server.PAIR_SIDE_PREDICATE_SWAP,
+                RELATIONAL_PROOF_FIELDS=server.RELATIONAL_PROOF_FIELDS)
+            baseline_rank = mixin._pairwise_rank.__get__(lab, type(lab))
+        baseline_features = None
+        current_features = lab._pair_features
+        if args.baseline_features:
+            from ..app import server
+            spec = importlib.util.spec_from_file_location(
+                "recommendation.mining.baseline_lifecycle", args.baseline_features)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            kwargs = {name: getattr(server, name) for name in
+                      inspect.signature(module.make_model_lifecycle_mixin).parameters}
+            baseline_features = module.make_model_lifecycle_mixin(**kwargs)._pair_features.__get__(lab, type(lab))
         topology = lab._pair_channel_topology
         def uncached_topology():
             lab._pair_topology_signature = None
             return topology()
         for run in range(args.rounds):
-            modes = ([("uncached_topology", score_batch), ("sequential", score_batch)]
+            modes = ([("baseline", score_batch), ("optimized", score_batch)]
+                     if baseline_rank else
+                     [("uncached_topology", score_batch), ("sequential", score_batch)]
                      if args.compare_topology else
                      [("sequential", score_batch), ("shared", score_batch_shared)])
             if run % 2:
                 modes.reverse()
             for mode, function in modes:
+                lab._pairwise_rank = baseline_rank if mode == "baseline" else current_rank
+                lab._pair_features = baseline_features if mode == "baseline" and baseline_features else current_features
                 lab._pair_channel_topology = uncached_topology if mode == "uncached_topology" else topology
                 for name in ("_proof_cache", "_point_channel_proof_cache", "_pair_proof_cache",
                              "_pair_channel_proof_cache", "_pair_margin_cache"):
-                    getattr(lab, name).clear()
+                    if not args.warm_proofs:
+                        getattr(lab, name).clear()
                 point, pair = lab._point_query_calls, lab._pair_query_calls
                 sampler = ProcessTreeSampler(os.getpid(), 0.25)
                 sampler.start()
@@ -81,6 +126,11 @@ def main():
                     result = []
                     batch_times = []
                     for offset in range(0, len(jobs), args.batch_size):
+                        if args.fresh_per_job:
+                            for name in ("_proof_cache", "_point_channel_proof_cache",
+                                         "_pair_proof_cache", "_pair_channel_proof_cache",
+                                         "_pair_margin_cache"):
+                                getattr(lab, name).clear()
                         tick = time.perf_counter()
                         result.extend(function(lab, jobs[offset:offset + args.batch_size]))
                         batch_times.append(time.perf_counter() - tick)
