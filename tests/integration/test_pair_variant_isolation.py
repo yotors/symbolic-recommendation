@@ -512,6 +512,13 @@ class HostVariantAggregationTest(unittest.TestCase):
         self.assertEqual(lab.engine.calls, [])
         self.assertEqual(lab.engine.added, [])
 
+    def test_cached_topology_detects_contract_mutation(self):
+        lab = _bare_lab()
+        lab._pair_channel_topology()
+        lab.pair_rules[0]["proof_factorization"]["premise_tv"] = [0.5, 1.0]
+        with self.assertRaisesRegex(RuntimeError, "not safely factorable"):
+            lab._pair_channel_topology()
+
     def test_only_maximum_variant_margin_counts_once_per_dependency(self):
         lab = _bare_lab()
         other_dependency = "pair_mined_cluster_2"

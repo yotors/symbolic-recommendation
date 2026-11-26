@@ -235,6 +235,53 @@ def make_pairwise_ranking_mixin(
                 "total_seconds":cache_seconds,
             }
 
+        def _pair_channel_topology(self):
+            """Validate and reuse immutable compiler contracts, detecting mutations."""
+            signature = (
+                tuple(self._pair_rule_sources),
+                tuple((rule.get("id"), rule.get("dependency_id"),
+                       rule.get("proof_channel_id"), rule.get("variant_id"),
+                       tuple(tuple(item) for item in rule.get("premises", ())),
+                       json.dumps(rule.get("proof_factorization", {}),
+                                  sort_keys=True, separators=(",", ":")))
+                      for rule in self.pair_rules),
+            )
+            if signature == getattr(self, "_pair_topology_signature", None):
+                return self._pair_topology_cache
+            producers = {}
+            for rule in self.pair_rules:
+                root = (rule.get("dependency_id", rule["id"]),
+                        rule.get("proof_channel_id", rule.get("dependency_id", rule["id"])))
+                producers.setdefault(root, []).append(rule)
+            source_hashes = {hashlib.sha256(source.encode("utf-8")).hexdigest()
+                             for source in self._pair_rule_sources}
+            topology = {}
+            for (dependency, channel), rules in producers.items():
+                if len(rules) != 1:
+                    raise RuntimeError(f"proof channel {(dependency, channel)!r} has {len(rules)} producers")
+                rule = rules[0]
+                premises = tuple(rule.get("premises", ()))
+                predicates = [predicate for predicate, _value in premises]
+                contract = rule.get("proof_factorization", {})
+                if (not premises or len(predicates) != len(set(predicates))
+                        or channel == dependency or channel != rule.get("variant_id")
+                        or any(not isinstance(predicate, str)
+                               or not re.fullmatch(r"[a-z][a-z0-9_]*", predicate)
+                               or not isinstance(value, str) for predicate, value in premises)
+                        or contract.get("schema") != "isolated_extensional_pair_channel_v1"
+                        or contract.get("case_variable") != "$pair"
+                        or contract.get("premise_tv") != [1.0, 1.0]
+                        or contract.get("single_channel_producer") is not True
+                        or contract.get("dependency_id") != dependency
+                        or contract.get("proof_channel_id") != channel
+                        or contract.get("premises") != [list(item) for item in premises]
+                        or contract.get("rule_source_sha256") not in source_hashes):
+                    raise RuntimeError(f"proof channel {(dependency, channel)!r} is not safely factorable")
+                topology[(dependency, channel)] = premises
+            self._pair_topology_signature = signature
+            self._pair_topology_cache = topology
+            return topology
+
         def _proofs_for_pair_specs(self,specs,*,timeout_sec=None):
             runtime_started=time.perf_counter()
             timeout_sec=(self._serving_reasoner_timeout()
@@ -270,54 +317,7 @@ def make_pairwise_ranking_mixin(
             query_seconds=0.0; inserted_template_atoms=0
             topology_started=time.perf_counter()
             supplied_attrs={case:attrs for case,attrs in specs}
-            rules_by_root={}
-            for rule in self.pair_rules:
-                root=(
-                    rule.get("dependency_id",rule["id"]),
-                    rule.get("proof_channel_id",rule.get(
-                        "dependency_id",rule["id"]
-                    )),
-                )
-                rules_by_root.setdefault(root,[]).append(rule)
-            # Exact factorization is deliberately fail-closed.  Every queried
-            # root must have one producer, an isolated variant channel, and a
-            # conjunction of keyed same-case extensional facts.  Shared-target
-            # posterior mode follows the unfactorized branch below.
-            topology={}
-            compiled_source_hashes={hashlib.sha256(source.encode("utf-8")).hexdigest()
-                                    for source in self._pair_rule_sources}
-            for root,producers in rules_by_root.items():
-                dependency,channel=root
-                if len(producers)!=1:
-                    raise RuntimeError(
-                        f"proof channel {root!r} has {len(producers)} producers"
-                    )
-                rule=producers[0]
-                premises=tuple(rule.get("premises",()))
-                predicates=[predicate for predicate,_value in premises]
-                contract=rule.get("proof_factorization",{})
-                if (not premises or len(predicates)!=len(set(predicates))
-                        or channel==dependency
-                        or channel!=rule.get("variant_id")
-                        or any(not isinstance(predicate,str)
-                               or not re.fullmatch(r"[a-z][a-z0-9_]*",predicate)
-                               or not isinstance(value,str)
-                               for predicate,value in premises)
-                        or contract.get("schema")!="isolated_extensional_pair_channel_v1"
-                        or contract.get("case_variable")!="$pair"
-                        or contract.get("premise_tv")!=[1.0,1.0]
-                        or contract.get("single_channel_producer") is not True
-                        or contract.get("dependency_id")!=dependency
-                        or contract.get("proof_channel_id")!=channel
-                        or contract.get("premises")!=[
-                            list(item) for item in premises
-                        ]
-                        or contract.get("rule_source_sha256")
-                           not in compiled_source_hashes):
-                    raise RuntimeError(
-                        f"proof channel {root!r} is not safely factorable"
-                    )
-                topology[root]=premises
+            topology=self._pair_channel_topology()
             topology_seconds=time.perf_counter()-topology_started
             activation_started=time.perf_counter()
             active_by_case={case:[] for case in missing}
