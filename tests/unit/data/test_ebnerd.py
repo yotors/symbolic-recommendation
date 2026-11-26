@@ -11,7 +11,16 @@ def _write(path, rows):
     pq.write_table(pa.Table.from_pylist(rows), path)
 
 
-def test_loader_builds_causal_global_and_recent_ctr(tmp_path):
+def test_loader_builds_causal_global_and_recent_ctr(tmp_path, monkeypatch):
+    import recommendation.adapters.ebnerd as adapter
+    calls = []
+    selected = adapter._selected_impressions
+
+    def track_selection(rows, **kwargs):
+        calls.append((kwargs["split"], kwargs["seed"]))
+        return selected(rows, **kwargs)
+
+    monkeypatch.setattr(adapter, "_selected_impressions", track_selection)
     _write(tmp_path / "articles.parquet", [
         {
             "article_id": article_id,
@@ -60,8 +69,16 @@ def test_loader_builds_causal_global_and_recent_ctr(tmp_path):
 
     data = load_ebnerd(
         tmp_path, max_train_cases=4, max_eval_impressions=1,
-        content_workspace=False,
+        content_workspace=False, seed=7, eval_seed=29,
     )
+    assert calls == [("train", 7), ("validation", 29)]
+    assert data["metadata"]["evaluation_seed"] == 29
+    same_training = load_ebnerd(
+        tmp_path, max_train_cases=4, max_eval_impressions=1,
+        content_workspace=False, seed=7,
+    )
+    assert data["events"] == same_training["events"]
+    assert data["title_idf_model"] == same_training["title_idf_model"]
 
     first = data["events"][:2]
     second = data["events"][2:]

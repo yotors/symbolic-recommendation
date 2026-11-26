@@ -207,6 +207,7 @@ def load_ebnerd(
     root: str | Path, *, max_train_cases: int | None = DEFAULT_MAX_TRAIN_CASES,
     max_eval_impressions: int | None = DEFAULT_MAX_EVAL_IMPRESSIONS,
     history_limit: int = DEFAULT_HISTORY_LIMIT, seed: int = 7,
+    eval_seed: int | None = None,
     recent_ctr_hours: int = DEFAULT_RECENT_CTR_HOURS,
     recent_ctr_prior_weight: float = DEFAULT_RECENT_CTR_PRIOR_WEIGHT,
     content_workspace: bool = True,
@@ -241,7 +242,7 @@ def load_ebnerd(
         train_rows, split="train", seed=seed, max_cases=max_train_cases,
     )
     selected_valid = _selected_impressions(
-        valid_rows, split="validation", seed=seed,
+        valid_rows, split="validation", seed=seed if eval_seed is None else eval_seed,
         max_impressions=max_eval_impressions,
     )
     exposed = (
@@ -391,6 +392,7 @@ def load_ebnerd(
         "events": events, "tests": tests, "title_idf_model": idf,
         "metadata": {
             "dataset": "EB-NeRD-small", "root": str(root), "seed": seed,
+            "evaluation_seed": seed if eval_seed is None else eval_seed,
             "sampling": "seeded hash-priority complete impressions",
             "history_policy": (
                 "split-initial history plus every chronologically earlier source click"
@@ -457,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_RECENT_CTR_PRIOR_WEIGHT,
     )
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--eval-seed", type=int, help="select evaluation impressions independently of training")
     parser.add_argument("--no-content-workspace", action="store_true")
     args = parser.parse_args(argv)
     if args.output.exists() or args.output.is_symlink():
@@ -464,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     data = load_ebnerd(
         args.root, max_train_cases=args.max_train_cases,
         max_eval_impressions=args.max_eval_impressions,
-        history_limit=args.history_limit, seed=args.seed,
+        history_limit=args.history_limit, seed=args.seed, eval_seed=args.eval_seed,
         recent_ctr_hours=args.recent_ctr_hours,
         recent_ctr_prior_weight=args.recent_ctr_prior_weight,
         content_workspace=not args.no_content_workspace,
