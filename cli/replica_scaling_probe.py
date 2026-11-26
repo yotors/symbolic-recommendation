@@ -31,7 +31,7 @@ def _digest(path):
     return value.hexdigest()
 
 
-def _worker(data_path, model_path, warmup, tasks, replies):
+def _worker(data_path, model_path, warmup, tasks, replies, fresh_proofs):
     from ..app.server import Lab
     lab = None
     try:
@@ -53,6 +53,13 @@ def _worker(data_path, model_path, warmup, tasks, replies):
             index, submitted, job = task
             start = time.monotonic()
             try:
+                if fresh_proofs:
+                    # Force actual query_many calls; the reasoner's own loaded
+                    # facts and internal runtime state remain warm.
+                    for name in ("_proof_cache", "_point_channel_proof_cache",
+                                 "_pair_proof_cache", "_pair_channel_proof_cache",
+                                 "_pair_margin_cache"):
+                        getattr(lab, name).clear()
                 point_before, pair_before = lab._point_query_calls, lab._pair_query_calls
                 rows = lab.score(job["user"], job["candidates"], job["contexts"],
                                  limit=0, cache_result=False)
@@ -98,11 +105,11 @@ def _next(replies, workers, timeout):
         return result
 
 
-def _level(count, jobs, warmup, data, model, *, inflight, rounds, timeout):
+def _level(count, jobs, warmup, data, model, *, inflight, rounds, timeout, fresh_proofs):
     context = mp.get_context("spawn")
     tasks, replies = context.Queue(), context.Queue()
     sampler = ProcessTreeSampler(os.getpid(), 0.25)
-    workers = [context.Process(target=_worker, args=(str(data), str(model), warmup, tasks, replies))
+    workers = [context.Process(target=_worker, args=(str(data), str(model), warmup, tasks, replies, fresh_proofs))
                for _ in range(count)]
     sampler.start()
     work_sampler = None
@@ -176,6 +183,8 @@ def main():
     parser.add_argument("--slate-size", type=int, default=40)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument("--fresh-proofs", action="store_true",
+                        help="re-query proof channels for every job; reasoner facts remain loaded")
     args = parser.parse_args()
     if (args.output.exists() or not args.replicas or len(set(args.replicas)) != len(args.replicas)
             or min(args.replicas) < 1 or args.jobs < 2 or args.rounds < 1
@@ -204,13 +213,15 @@ def main():
                                          ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")}},
               "dataset_sha256": _digest(args.data), "model_file_sha256": _digest(args.model),
               "jobs": args.jobs, "rounds": args.rounds, "inflight": args.inflight,
-              "slate_size": args.slate_size, "seed": args.seed, "replicas": []}
+              "slate_size": args.slate_size, "seed": args.seed,
+              "fresh_proofs": args.fresh_proofs, "replicas": []}
     reference = None
     try:
         for count in args.replicas:
             print(json.dumps({"starting_replicas": count}), flush=True)
             result = _level(count, jobs, warmup, args.data, args.model,
-                            inflight=args.inflight, rounds=args.rounds, timeout=args.timeout)
+                            inflight=args.inflight, rounds=args.rounds, timeout=args.timeout,
+                            fresh_proofs=args.fresh_proofs)
             signatures = [row.get("signature") for row in result["jobs"]]
             result["ranking_mismatches_vs_first"] = 0 if reference is None else sum(a != b for a, b in zip(reference, signatures))
             if reference is None: reference = signatures
