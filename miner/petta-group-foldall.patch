@@ -1,0 +1,105 @@
+--- src/translator.pl
++++ src/translator.pl
+@@ -362,6 +362,75 @@
+ 
+ %Calling reduce from aggregate function foldall needs this argument wrapping
+ agg_reduce(AF, Acc, Val, NewAcc) :- reduce([AF, Acc, Val], NewAcc).
++
++% Group a nondeterministic stream without first reifying every generated row.
++% ``Pair`` must be a two-element MeTTa expression ``(Key Value)``.  Each key
++% receives an independent copy of Init and is folded with the same reducer
++% contract as foldall.  A mutable hash dictionary makes the expected update
++% cost constant and bounds memory by the number of distinct keys rather than
++% the number of generated records.  Hash buckets retain and compare the full
++% ground key, so term_hash collisions cannot merge unrelated groups.
++:- meta_predicate group_foldall(3, 0, ?, +, -).
++group_foldall(Op, Goal, Pair, Init, Groups) :-
++    State = state(_{}),
++    (   call(Goal),
++        (   Pair = [Key, Value]
++        ->  (   ground(Key)
++            ->  true
++            ;   throw(error(instantiation_error,
++                            context(group_foldall/5,
++                                    'group-foldall key must be ground')))
++            )
++        ;   throw(error(type_error(group_value_pair, Pair),
++                        context(group_foldall/5,
++                                'generator must yield (Key Value)')))
++        ),
++        term_hash(Key, Hash),
++        arg(1, State, Dict0),
++        (   get_dict(Hash, Dict0, Bucket0)
++        ->  group_foldall_bucket(
++                Bucket0, Key, Value, Op, Init, Bucket),
++            nb_set_dict(Hash, Dict0, Bucket)
++        ;   copy_term(Init, Acc0),
++            call(Op, Acc0, Value, Acc),
++            put_dict(Hash, Dict0, [group(Key, Acc)], Dict),
++            nb_setarg(1, State, Dict)
++        ),
++        fail
++    ;   arg(1, State, FinalDict),
++        dict_pairs(FinalDict, _, HashBuckets),
++        group_foldall_entries(HashBuckets, Unsorted),
++        keysort(Unsorted, Sorted),
++        group_foldall_pairs(Sorted, Groups)
++    ).
++
++group_foldall_bucket(
++        [group(StoredKey, Acc0)|Tail], Key, Value, Op, _, Bucket) :-
++    StoredKey == Key, !,
++    call(Op, Acc0, Value, Acc),
++    Bucket = [group(StoredKey, Acc)|Tail].
++group_foldall_bucket(
++        [Head|Tail], Key, Value, Op, Init, [Head|Bucket]) :-
++    group_foldall_bucket(Tail, Key, Value, Op, Init, Bucket).
++group_foldall_bucket([], Key, Value, Op, Init, [group(Key, Acc)]) :-
++    copy_term(Init, Acc0),
++    call(Op, Acc0, Value, Acc).
++
++group_foldall_entries([], []).
++group_foldall_entries([_-Bucket|Tail], Entries) :-
++    group_foldall_bucket_entries(Bucket, BucketEntries),
++    group_foldall_entries(Tail, TailEntries),
++    append(BucketEntries, TailEntries, Entries).
++
++group_foldall_bucket_entries([], []).
++group_foldall_bucket_entries(
++        [group(Key, Value)|Tail], [Key-Value|Entries]) :-
++    group_foldall_bucket_entries(Tail, Entries).
++
++group_foldall_pairs([], []).
++group_foldall_pairs([Key-Value|Tail], [[Key, Value]|Groups]) :-
++    group_foldall_pairs(Tail, Groups).
++
+ 
+ %Combined expr translation to goals list
+ translate_expr_to_conj(Input, Conj, Out) :-
+@@ -911,6 +980,26 @@
+              append(Tmp1, GsGF, Tmp2),
+              foldall_out_type(AFV, Init, Out),
+              append(Tmp2, [ConjInit, foldall(agg_reduce(AFV, V), reduce(GenList, V), Init, Out)], Goals)
++        ; HV == 'group-foldall', T = [AF, GF, InitS]
++          -> translate_expr_to_conj(InitS, ConjInit, Init),
++             translate_expr(AF, GsAF, AFV),
++             ( GF = [M|_], (M==match ; M==let ; M=='let*') -> LambdaGF = ['|->', [], GF],
++                                                              translate_expr(LambdaGF, GsGF, GFHV),
++                                                              GenList = [GFHV]
++             ; is_list(GF) -> GF = [GFH|GFA],
++                              translate_expr(GFH, GsGFH, GFHV),
++                              translate_args(GFA, GsGFA, GFAv),
++                              append(GsGFH, GsGFA, GsGF),
++                              GenList = [GFHV|GFAv]
++             ; translate_expr(GF, GsGF, GFHV),
++               GenList = [GFHV] ),
++             append(GsH, GsAF, Tmp1),
++             append(Tmp1, GsGF, Tmp2),
++             append(Tmp2,
++                    [ConjInit,
++                     group_foldall(agg_reduce(AFV),
++                                   reduce(GenList, Pair), Pair, Init, Out)],
++                    Goals)
+         %--- Higher-order functions with pseudo-lambdas and lambdas ---:
+         ; special_builtin_form(HV, T, foldl_pseudo_lambda),
+           T = [List, Init, AccVar, XVar, Body]
