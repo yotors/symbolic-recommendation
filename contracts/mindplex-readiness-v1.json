@@ -1,0 +1,29 @@
+{
+  "version": "mindplex-readiness-v1",
+  "scope": "Pre-integration data requirements for offline mining and pairwise evaluation; not an implementation of a Mindplex reader.",
+  "opportunity": {
+    "required": ["slate_id", "user_or_session_id", "surface", "served_at", "ordered_candidate_ids", "displayed_content_versions", "pre_display_user_state_reference", "logging_policy_version"],
+    "per_candidate": ["post_id", "position", "visibility_event_id", "visible_at", "outcome_event_id", "outcome_type", "outcome_at"],
+    "principles": ["Record the whole returned slate separately from actual visibility.", "Never infer a slate by grouping events with similar timestamps.", "Retain a versioned pre-display snapshot; do not reconstruct it from present-day facts."]
+  },
+  "outcome_policy": {
+    "target": "open",
+    "window": "24 hours from first confirmed visibility; configurable and versioned",
+    "positive": "A recorded open within the window, available by the split cutoff.",
+    "negative": "No open within the window only when delivery coverage is certified for the complete window and the window has matured.",
+    "unknown": "Not visible, missing pre-display snapshot, pending window, or incomplete outcome coverage.",
+    "other_actions": "Keep like, dislike, save, share and completion separate; do not treat an unrecorded action as a negative."
+  },
+  "feature_sources": [
+    {"name": "content_versions_and_taxonomy", "priority": "required", "fields": ["content version", "post publication and edit timestamps", "format", "topic and category IDs", "length"], "backend": "Current content facts exist; retain the served version and historical labels."},
+    {"name": "ordered_reader_history", "priority": "required", "fields": ["prior post IDs", "interaction types and timestamps", "versions of prior posts"], "backend": "Current user facts and summaries exist; confirm a pre-display ordered snapshot can be retained."},
+    {"name": "exposure_and_outcome_counts", "priority": "recommended", "fields": ["eligible impressions", "confirmed visible counts", "opens", "timestamps", "counting and coverage policy"], "backend": "Events and hourly aggregates exist; causal historical counts and delivery coverage require verification."},
+    {"name": "text_semantic_vectors", "priority": "needed_for_mind_champion_feature_parity", "fields": ["content-versioned vector", "embedding model version", "available-at timestamp"], "backend": "Not supplied by the reviewed fact derivation. A different validated feature configuration can omit these."},
+    {"name": "entities_and_semantic_relations", "priority": "recommended", "fields": ["stable entity IDs", "versioned concepts and relationships", "extractor version", "provenance and confidence", "available-at timestamp"], "backend": "Not supplied by the reviewed content fact derivation; usefulness on Mindplex remains to be evaluated."}
+  ],
+  "evaluation": {
+    "splits": "Chronological train, calibration and held-out evaluation, with labels frozen at each split cutoff.",
+    "pairing": "Compare a confirmed opened candidate with a certified non-opened visible candidate from the same actual slate. Unknowns never become negative pairs.",
+    "note": "No cross-dataset AUC comparison proves a missing feature caused a difference; test feature contributions on Mindplex data after integration."
+  }
+}
