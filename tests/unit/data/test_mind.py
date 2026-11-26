@@ -597,7 +597,7 @@ class MindAdapterTest(unittest.TestCase):
             ]) + "\n")
         with zipfile.ZipFile(companion_path, "w") as archive:
             archive.writestr("behaviors.tsv", "\n".join([
-                f"LATE\tU1\t11/16/2019 11:05:00 AM\t{official_late_history}\tN1-0 N2-1",
+                f"LATE\tU1\t11/15/2019 11:05:00 AM\t{official_late_history}\tN1-0 N2-1",
                 "EARLY\tU2\t11/15/2019 9:05:00 AM\tN2\tN1-1 N2-0",
             ]) + "\n")
 
@@ -651,6 +651,10 @@ class MindAdapterTest(unittest.TestCase):
         )
         # The later impression may use outcomes from EARLY.
         self.assertEqual(by_impression["LATE"]["N1"]["ctr_bucket"], "medium")
+        self.assertAlmostEqual(
+            by_impression["LATE"]["N1"]["recent_empirical_ctr"],
+            (1 + 5 * (2 / 11)) / 6, places=7,
+        )
         self.assertEqual(
             by_impression["LATE"]["N1"]["freshness_bucket"], "recent"
         )
@@ -722,6 +726,84 @@ class MindAdapterTest(unittest.TestCase):
             11 / 21,
             places=7,
         )
+        self.assertAlmostEqual(
+            later_by_article["N1"]["recent_empirical_ctr"],
+            (1 + 5 * (2 / 11)) / 6, places=7,
+        )
+
+        # Once the earlier observation falls outside six hours, the recent
+        # estimate backs off to the global posterior rather than retaining it.
+        with zipfile.ZipFile(companion_path, "w") as archive:
+            archive.writestr("behaviors.tsv", "\n".join([
+                f"LATE\tU1\t11/16/2019 11:05:00 AM\t{official_late_history}\tN1-0 N2-1",
+                "EARLY\tU2\t11/15/2019 9:05:00 AM\tN2\tN1-1 N2-0",
+            ]) + "\n")
+        expired = load_mind(archive_path, max_train_cases=4, max_eval_impressions=1,
+                            training_behaviors_path=companion_path, seed=7)
+        late = next(event for event in expired["events"]
+                    if event["source_impression_id"] == "LATE"
+                    and event["source_article_id"] == "N1")
+        self.assertAlmostEqual(late["recent_empirical_ctr"], 2 / 11, places=7)
+
+    def test_official_recent_ctr_freezes_equal_timestamp_impressions(self):
+        archive_path = self.root / "same_time_reczoo.zip"
+        companion_path = self.root / "same_time_behaviors.zip"
+        evaluation_path = self.root / "same_time_valid_behaviors.zip"
+        header = ("imp_id,click,hour,user_id,news_id,cat,sub_cat,title_entities,"
+                  "abstract_entities,news_his,cat_his,subcat_his")
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("news_corpus.tsv", "news_id\tcat\tsub_cat\ttitle_entities\tabstract_entities\ttitle\tabstract\n"
+                             "N1\tnews\tworld\t\t\tOne\tOne\nN2\tnews\tpolitics\t\t\tTwo\tTwo\n")
+            archive.writestr("train.csv", "\n".join([header,
+                "A,1,9AM,U1,N1,news,world,,,N2,news,politics",
+                "A,0,9AM,U1,N2,news,politics,,,N2,news,politics",
+                "B,0,9AM,U2,N1,news,world,,,N2,news,politics",
+                "B,1,9AM,U2,N2,news,politics,,,N2,news,politics",
+                "C,1,10AM,U3,N1,news,world,,,N2,news,politics",
+                "C,0,10AM,U3,N2,news,politics,,,N2,news,politics",
+            ]) + "\n")
+            archive.writestr("valid.csv", "\n".join([header,
+                "V,1,10AM,U4,N1,news,world,,,N2,news,politics",
+                "V,0,10AM,U4,N2,news,politics,,,N2,news,politics",
+                "V2,1,8PM,U4,N1,news,world,,,N2,news,politics",
+                "V2,0,8PM,U4,N2,news,politics,,,N2,news,politics",
+            ]) + "\n")
+        with zipfile.ZipFile(companion_path, "w") as archive:
+            archive.writestr("behaviors.tsv", "\n".join([
+                "A\tU1\t11/15/2019 9:00:00 AM\tN2\tN1-1 N2-0",
+                "B\tU2\t11/15/2019 9:00:00 AM\tN2\tN1-0 N2-1",
+                "C\tU3\t11/15/2019 10:00:00 AM\tN2\tN1-1 N2-0",
+            ]) + "\n")
+        with zipfile.ZipFile(evaluation_path, "w") as archive:
+            archive.writestr("behaviors.tsv", "\n".join([
+                "V\tU4\t11/15/2019 10:30:00 AM\tN2\tN1-1 N2-0",
+                "V2\tU4\t11/15/2019 8:30:00 PM\tN2\tN1-1 N2-0",
+            ]) + "\n")
+        data = load_mind(archive_path, max_train_cases=6, max_eval_impressions=None,
+                         training_behaviors_path=companion_path,
+                         evaluation_behaviors_path=evaluation_path, max_eval_users=1)
+        n1 = {event["source_impression_id"]: event["recent_empirical_ctr"]
+              for event in data["events"] if event["source_article_id"] == "N1"}
+        self.assertAlmostEqual(n1["A"], 0.1)
+        self.assertAlmostEqual(n1["B"], 0.1)
+        self.assertAlmostEqual(n1["C"], (1 + 5 * (2 / 12)) / 7, places=7)
+        source_to_id = {article["source_id"]: article["id"] for article in data["articles"]}
+        contexts = {case["source_impression_id"]: case["candidate_context"][source_to_id["N1"]]
+                    for case in data["tests"]}
+        self.assertAlmostEqual(contexts["V"]["recent_empirical_ctr"],
+                               (2 + 5 * (3 / 13)) / 8, places=7)
+        self.assertAlmostEqual(contexts["V2"]["recent_empirical_ctr"], 3 / 13, places=7)
+        # A frozen training population must not contain observations at or
+        # after an evaluation impression's timestamp.
+        with zipfile.ZipFile(evaluation_path, "w") as archive:
+            archive.writestr("behaviors.tsv", "\n".join([
+                "V\tU4\t11/15/2019 10:00:00 AM\tN2\tN1-1 N2-0",
+                "V2\tU4\t11/15/2019 8:30:00 PM\tN2\tN1-1 N2-0",
+            ]) + "\n")
+        with self.assertRaisesRegex(MindDataError, "Evaluation must follow"):
+            load_mind(archive_path, max_train_cases=6, max_eval_impressions=None,
+                      training_behaviors_path=companion_path,
+                      evaluation_behaviors_path=evaluation_path, max_eval_users=1)
 
     def test_official_training_companion_rejects_candidate_mismatch(self):
         archive_path = self.root / "training_mismatch_reczoo.zip"

@@ -63,7 +63,7 @@ BEHAVIOR_COLUMNS = 5
 DEFAULT_MAX_TRAIN_CASES = 5_000
 DEFAULT_MAX_EVAL_IMPRESSIONS = 500
 _RECZOO_HISTORY_LIMIT = 50
-_RECZOO_CACHE_VERSION = "whole-impression-full-stream-causal-momentum-v18"
+_RECZOO_CACHE_VERSION = "whole-impression-full-stream-causal-momentum-v19"
 _RECENT_CTR_HOURS = 6
 _RECENT_CTR_PRIOR_WEIGHT = 5.0
 _TIME_FORMATS = (
@@ -1508,6 +1508,8 @@ def _reczoo_context(
     article_text_vectors: dict[str, Any] | None = None,
     subcategory_transition_model: dict[str, Any] | None = None,
     title_idf_model: dict[str, Any] | None = None,
+    recent_exposures: Counter[str] | None = None,
+    recent_clicks: Counter[str] | None = None,
 ) -> dict[str, Any]:
     history = _caret_values(row.get("news_his", ""))
     history_topics = [
@@ -1553,6 +1555,8 @@ def _reczoo_context(
             article["subcategory"], recent_subcategories,
             subcategory_transition_model,
         ),
+        recent_exposures=recent_exposures,
+        recent_clicks=recent_clicks,
     )
     multi_interest = build_multi_interest_facts(
         {**article, "id": article["source_id"]},
@@ -1661,6 +1665,7 @@ def _load_reczoo_archive(
         train_source_users: set[str] = set()
         reczoo_training_impression_digests: dict[str, str] = {}
         official_train_audit: dict[str, Any] | None = None
+        official_training_end: datetime | None = None
 
         def projected_article_id(source_id: str) -> str:
             article = news.get(source_id)
@@ -1728,6 +1733,10 @@ def _load_reczoo_archive(
                         article_text_vectors,
                         subcategory_transition_model,
                         title_idf_model,
+                        (Counter({source_article: item["prior_recent_exposures"]})
+                         if "prior_recent_exposures" in item else None),
+                        (Counter({source_article: item["prior_recent_clicks"]})
+                         if "prior_recent_clicks" in item else None),
                     )
                     # This value was captured from counters frozen before the
                     # complete impression.  Never replace it with the final
@@ -2110,6 +2119,9 @@ def _load_reczoo_archive(
                     ] = Counter()
                     replay_global_exposures = 0
                     replay_global_clicks = 0
+                    replay_recent_exposures: Counter[str] = Counter()
+                    replay_recent_clicks: Counter[str] = Counter()
+                    replay_recent_rows: deque[tuple[datetime, tuple[str, ...], tuple[str, ...]]] = deque()
 
                     for _timestamp, timestamp_entries in itertools.groupby(
                         official_training_population,
@@ -2117,6 +2129,11 @@ def _load_reczoo_archive(
                     ):
                         batch = list(timestamp_entries)
                         batch_start_sequence = replay_sequence
+                        cutoff = _timestamp - timedelta(hours=_RECENT_CTR_HOURS)
+                        while replay_recent_rows and replay_recent_rows[0][0] < cutoff:
+                            _time, old_candidates, old_clicked = replay_recent_rows.popleft()
+                            replay_recent_exposures.subtract(old_candidates)
+                            replay_recent_clicks.subtract(old_clicked)
 
                         # Capture every feature before revealing any outcome
                         # from this timestamp group.
@@ -2136,6 +2153,8 @@ def _load_reczoo_archive(
                                     source_id
                                 ]
                                 item["prior_clicks"] = replay_clicks[source_id]
+                                item["prior_recent_exposures"] = replay_recent_exposures[source_id]
+                                item["prior_recent_clicks"] = replay_recent_clicks[source_id]
                                 item["prior_first_seen"] = (
                                     replay_first_seen.get(source_id)
                                 )
@@ -2195,6 +2214,13 @@ def _load_reczoo_archive(
                                     replay_transition_exposures[key] += 1
                                     replay_transition_clicks[key] += label
                                 replay_sequence += 1
+                            replay_recent_exposures.update(source for source, _ in official.candidates)
+                            replay_recent_clicks.update(source for source, label in official.candidates if label)
+                            replay_recent_rows.append((
+                                official.timestamp,
+                                tuple(source for source, _ in official.candidates),
+                                tuple(source for source, label in official.candidates if label),
+                            ))
 
                     # Training snapshots and validation/live priors now share
                     # one causal state definition: all official interactions
@@ -2284,6 +2310,7 @@ def _load_reczoo_archive(
                             "complete official training behavior stream"
                         ),
                     })
+                    official_training_end = official_training_population[-1].timestamp
                     del official_training_population
                     for (_timestamp, _line_number, _start,
                          selected_group, official) in ordered_train:
@@ -2524,6 +2551,23 @@ def _load_reczoo_archive(
                     "Selected official MIND impressions are absent from RecZoo: "
                     + ", ".join(sorted(missing_official)[:5])
                 )
+            if official_training_end is not None:
+                source_by_id = {article["id"]: source for source, article in news.items()}
+                for case in sorted(selected_tests, key=lambda item: item["timestamp"]):
+                    timestamp = datetime.fromisoformat(case["timestamp"])
+                    if timestamp <= official_training_end:
+                        raise MindDataError("Evaluation must follow the complete training population")
+                    cutoff = timestamp - timedelta(hours=_RECENT_CTR_HOURS)
+                    while replay_recent_rows and replay_recent_rows[0][0] < cutoff:
+                        _time, old_candidates, old_clicked = replay_recent_rows.popleft()
+                        replay_recent_exposures.subtract(old_candidates)
+                        replay_recent_clicks.subtract(old_clicked)
+                    for article_id, context in case["candidate_context"].items():
+                        source = source_by_id[article_id]
+                        empirical = (train_clicks[source] + 1.0) / (train_exposures[source] + 10.0)
+                        context["recent_empirical_ctr"] = round(
+                            (replay_recent_clicks[source] + _RECENT_CTR_PRIOR_WEIGHT * empirical)
+                            / (replay_recent_exposures[source] + _RECENT_CTR_PRIOR_WEIGHT), 8)
             selected_tests.sort(key=lambda case: (
                 str(case["source_user_id"]),
                 str(case["timestamp"]),
@@ -2615,7 +2659,7 @@ def _load_reczoo_archive(
                 "RecZoo source-row order only; not wall-clock chronology"
             ),
             "training_feature_chronology": (
-                "CTR, freshness, and recent-subcategory transition contexts "
+                "CTR, six-hour recent CTR, freshness, and recent-subcategory transition contexts "
                 "are replayed over the complete official training population in "
                 "official timestamp order; equal timestamps share one frozen "
                 "pre-outcome state"
@@ -2666,6 +2710,10 @@ def _load_reczoo_archive(
             "subcategory_transition_cells": len(transition_exposures),
             "transition_training_encoding":"prequential-impression-v1",
             "causal_momentum":(
+                "Official training timestamps supply six-hour pre-impression "
+                "counts; validation uses frozen training counts when official "
+                "evaluation timestamps exist, otherwise the global posterior"
+                if official_train_audit is not None else
                 "RecZoo has no complete timestamps; recent_empirical_ctr "
                 "backs off exactly to the causal global Beta(1,9) posterior"
             ),
