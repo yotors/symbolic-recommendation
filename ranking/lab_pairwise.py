@@ -385,7 +385,7 @@ def make_pairwise_ranking_mixin(
                 for index,(predicate,value) in enumerate(premises,1):
                     facts.append(
                         f'(: fact_{template}_{index}_{predicate} '
-                        f'({predicate.title()} {template} {json.dumps(value)}) '
+                        f'({predicate.title()} {template} {self._metta_string(value)}) '
                         '(STV 1.0 1.0))'
                     )
                 pending_loaded.add(loaded_key)
@@ -1152,6 +1152,8 @@ def make_pairwise_ranking_mixin(
                     )
             for aid in candidates: self.article(aid)
             contexts=contexts or {}; limit=self.config["top_k"] if limit is None else int(limit)
+            for context in contexts.values():
+                self._validate_declared_context(context)
             # Proof references do not become miner predicates, but they are part
             # of a candidate's provenance identity. Without them, equal categorical
             # scopes from different history origins could reuse a cached row that
@@ -1164,7 +1166,7 @@ def make_pairwise_ranking_mixin(
                 context_key.append((
                     aid,
                     tuple((feature,candidate_context.get(feature))
-                          for feature in CONTEXT_FEATURES),
+                          for feature in self._context_features),
                     tuple((proof_field,references.get(proof_field,()))
                           for proof_field in proof_fields),
                 ))

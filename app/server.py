@@ -52,6 +52,7 @@ except ImportError as exc:
     raise RuntimeError("Run with PeTTaChainer/.venv; see recommendation/README.md") from exc
 
 from .reasoner import IsolatedPeTTaChainer
+from ..core.schema import target_mapping, validate_features
 from ..mining.rule_parser import FEATURES, POSITIVE, parse_rules, proof_tv
 
 LIVE_NEGATIVE_FEATURE = "recent_negative_match"
@@ -103,6 +104,9 @@ NUMERIC_PAIR_EVIDENCE = {
     **{name:f"pair_{name}_quantile" for name in LLM_NUMERIC_FEATURES},
 }
 PAIR_EVIDENCE_ALIASES = {
+    # Recent and long-term topic affinity overlap in the same user history;
+    # their proofs are alternatives in one dependency, not independent votes.
+    "pair_recent_affinity":"pair_long_affinity",
     **{f"pair_{name}":"pair_text_semantic_top3_mean" for name in LLM_NUMERIC_FEATURES},
     **{predicate:"pair_text_semantic_top3_mean"
        for predicate in LLM_QUANTILE_PAIR_PREDICATES},
@@ -132,6 +136,11 @@ PAIR_FEATURE_PROFILES = {
     "llm_conditional_quantile_causal_popularity": tuple(dict.fromkeys((
         *CAUSAL_POPULARITY_PAIR_FEATURES,
         *CHAMPION_PAIR_FEATURES,
+    ))),
+    "llm_conditional_quantile_causal_popularity_recent": tuple(dict.fromkeys((
+        *CAUSAL_POPULARITY_PAIR_FEATURES,
+        *CHAMPION_PAIR_FEATURES,
+        "pair_recent_affinity",
     ))),
 }
 PAIR_FEATURES = tuple(dict.fromkeys((
@@ -186,6 +195,7 @@ FEATURE_PROFILES = {"accuracy_detail": CHAMPION_POINT_FEATURES}
 
 PAIR_ORDERS = {
     "long_affinity": ("none", "low", "medium", "high"),
+    "recent_affinity": ("none", "low", "medium", "high"),
     "subcategory_affinity": ("none", "low", "medium", "high"),
     "title_overlap_detail": ("none", "one", "two", "three_plus"),
 }
@@ -193,6 +203,7 @@ PAIR_ORDERS = {
 # ``_pair_features`` for every orientation of every comparison.
 PAIR_ORDERED_COMPARISONS = {
     "pair_long_affinity":"long_affinity",
+    "pair_recent_affinity":"recent_affinity",
     "pair_subcategory_affinity":"subcategory_affinity",
     "pair_title_overlap":"title_overlap_detail",
 }
@@ -251,9 +262,11 @@ def _pair_candidate_source_features(predicates):
 
 
 MINER_LOCK = threading.RLock()
+_MINER_DEFINITIONS_LOADED = False
 MINING_WORKSPACE_SCHEMA_VERSION = 1
 MINING_WORKSPACE_MODE = "incremental_fpminer_support_petta_full_population_ctv"
-SERVING_MODEL_SCHEMA = "mindplex-symbolic-serving-model-v1"
+SERVING_MODEL_SCHEMA_LEGACY = "mindplex-symbolic-serving-model-v1"
+SERVING_MODEL_SCHEMA = "mindplex-symbolic-serving-model-v2"
 BACKGROUND_MINING_BUILD_MODE = (
     "incremental_fpminer_support_staged_snapshot"
 )
@@ -382,6 +395,7 @@ ModelLifecycleMixin = make_model_lifecycle_mixin(
     PAIR_STABLE_DOMINANCE_SOURCES=PAIR_STABLE_DOMINANCE_SOURCES,
     RELATIONAL_PROOF_FIELDS=RELATIONAL_PROOF_FIELDS,
     SERVING_MODEL_SCHEMA=SERVING_MODEL_SCHEMA,
+    SERVING_MODEL_SCHEMA_LEGACY=SERVING_MODEL_SCHEMA_LEGACY,
     _pair_feature_execution_plan=_pair_feature_execution_plan,
 )
 
@@ -391,12 +405,59 @@ class Lab(
 ):
     def __init__(self, data=None, *, symbolic_only=False, config=None,
                  serving_model=None, serving_only=False):
+        self._metta_string_encoding=("legacy_ascii" if serving_model is not None
+                                     and serving_model.get("schema")==SERVING_MODEL_SCHEMA_LEGACY
+                                     else "unicode")
         self.symbolic_only=bool(symbolic_only)
         self.serving_only=bool(serving_only)
         if self.symbolic_only and data is not None:
-            from ..pipelines.symbolic_data import strip_neural_evidence
+            from ..pipelines.symbolic_data import _excluded_field, strip_neural_evidence
+            schema=data.get("recommendation_schema") or {}
+            declared=schema.get("pre_exposure_features",[]) if isinstance(schema,dict) else []
+            if isinstance(declared,list) and any(isinstance(name,str) and _excluded_field(name) for name in declared):
+                raise ValueError("declared feature is excluded by the strict-symbolic evidence policy")
             data=strip_neural_evidence(data)
         self.lock = threading.RLock(); self.data = data or fixture()
+        declared=self.data.get("recommendation_schema") or {}
+        schema_fields={"schema_id","pre_exposure_features","positive_actions","negative_actions","evaluation_relevant","positive_is_engagement"}
+        if not isinstance(declared,dict) or set(declared)-schema_fields:
+            raise ValueError("recommendation_schema contains unsupported fields")
+        extra=declared.get("pre_exposure_features",[])
+        if not isinstance(extra,list):
+            raise ValueError("pre_exposure_features must be a list")
+        extra=validate_features(extra) if extra else ()
+        self._declared_context_features=tuple(name for name in extra if name not in CONTEXT_FEATURES)
+        self._context_features=tuple(dict.fromkeys((*CONTEXT_FEATURES,*self._declared_context_features)))
+        self._target_mapping=target_mapping(declared)
+        self._recommendation_schema_id=declared.get("schema_id")
+        if ((self._declared_context_features or self._target_mapping is not None)
+                and not self._recommendation_schema_id):
+            raise ValueError("a custom recommendation schema requires schema_id")
+        if (self._recommendation_schema_id is not None
+                and (not isinstance(self._recommendation_schema_id,str)
+                     or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}",self._recommendation_schema_id))):
+            raise ValueError("recommendation schema_id is invalid")
+        metadata_target=(self.data.get("metadata") or {}).get("target_schema")
+        if metadata_target is not None:
+            if not isinstance(metadata_target,dict) or target_mapping(metadata_target)!=self._target_mapping:
+                raise ValueError("dataset target schema does not match recommendation_schema")
+        if self._target_mapping is not None:
+            normalized=[]
+            for original in self.data.get("events",[]):
+                observed=original.get("observed_action",original.get("action"))
+                canonical=self._canonical_action(observed)
+                if "observed_action" in original and original.get("action") not in (observed,canonical):
+                    raise ValueError("stored outcome action conflicts with its target mapping")
+                normalized.append({**original,"observed_action":observed,"action":canonical})
+            self.data={**self.data,"events":normalized}
+        if serving_model is not None and isinstance(serving_model,dict):
+            model_features=serving_model.get("declared_context_features",[])
+            if not isinstance(model_features,list) or model_features!=list(self._declared_context_features):
+                raise ValueError("serving model feature schema does not match the data")
+            if serving_model.get("target_mapping")!=self._target_mapping:
+                raise ValueError("serving model target mapping does not match the data")
+            if serving_model.get("recommendation_schema_id")!=self._recommendation_schema_id:
+                raise ValueError("serving model schema_id does not match the data")
         self._semantic_workspace_model=self.data.get("semantic_workspace_model") or {}
         self._recency_workspace=(self.data.get("metadata") or {}).get("recency_workspace") or {}
         self._llm_workspace=(self.data.get("metadata") or {}).get("llm_workspace") or {}
@@ -458,7 +519,7 @@ class Lab(
             thread_name_prefix=f"recommendation-features-{self.instance_id[:8]}",
         ) if self._candidate_feature_workers>1 else None)
         self.config = {
-            # Fixed champion architecture (MIND-small development AUC 0.6891).
+            # Include prior exposure momentum when the dataset supplies it.
             "miner_strategy":"petta_conditional_seed_only",
             "aggregation":"weighted",
             "rule_rank":"quality",
@@ -471,7 +532,7 @@ class Lab(
             "pair_family_fusion":"balanced_rank",
             "pair_margin_transform":"log_odds",
             "pair_margin_power":1.0,
-            "pair_feature_profile":"llm_conditional_quantile",
+            "pair_feature_profile":"llm_conditional_quantile_causal_popularity",
             "pair_ctv_mode":"impression_macro",
             "pair_dependency_mode":"clustered",
             # Bounded operational and mining parameters.
@@ -562,11 +623,14 @@ class Lab(
         # PeTTa's named spaces are process-global. Each deterministic mining plan
         # gets a private, persistent space whose unchanged cases can be reused or
         # extended by delta; MINER_LOCK still serializes all PeTTa mutations.
+        global _MINER_DEFINITIONS_LOADED
         with MINER_LOCK:
             self.petta=PeTTa()
-            self.petta.load_metta_file(str(base/"helpers.metta"))
-            self.petta.load_metta_file(str(base/"fpMiner.metta"))
-            self.petta.load_metta_file(str(base/"conditionalMiner.metta"))
+            if not _MINER_DEFINITIONS_LOADED:
+                self.petta.load_metta_file(str(base/"helpers.metta"))
+                self.petta.load_metta_file(str(base/"fpMiner.metta"))
+                self.petta.load_metta_file(str(base/"conditionalMiner.metta"))
+                _MINER_DEFINITIONS_LOADED = True
             self._mining_workspaces=PeTTaWorkspaceCache(
                 self.petta,namespace=self.instance_id,batch_size=1000,
                 lock=MINER_LOCK,
@@ -658,6 +722,37 @@ class Lab(
             dispose=lambda built: self._dispose_background_mining(built),
             thread_name=f"recommendation-miner-{self.instance_id[:8]}",
         )
+
+    def _metta_string(self, value):
+        """Quote a value with the encoding recorded by the model snapshot."""
+        if (self._metta_string_encoding == "unicode" and isinstance(value, str)
+                and any(ord(char) < 32 for char in value)):
+            raise ValueError("MeTTa categorical values cannot contain control characters")
+        return json.dumps(value, ensure_ascii=self._metta_string_encoding == "legacy_ascii")
+
+    def _canonical_action(self, action):
+        if self._target_mapping is None:
+            if action not in {"click","skip","like","complete"}:
+                raise ValueError("invalid action")
+            return action
+        if action in self._target_mapping["positive_actions"]: return "click"
+        if action in self._target_mapping["negative_actions"]: return "skip"
+        raise ValueError(f"unmapped outcome action: {action!r}")
+
+    def _point_feature_names(self):
+        return tuple(dict.fromkeys((*FEATURE_PROFILES[self.config["feature_profile"]],
+                                    *self._declared_context_features)))
+
+    def _validate_declared_context(self, context):
+        if context is None:
+            return
+        if not isinstance(context,dict):
+            raise ValueError("candidate context must be an object")
+        for name in self._declared_context_features:
+            value=context.get(name)
+            if value is not None and (not isinstance(value,str) or len(value)>200
+                                      or any(ord(char)<32 for char in value)):
+                raise ValueError(f"declared feature {name!r} must be a short categorical string")
 
     def users(self):
         evaluation_users=list(dict.fromkeys(
@@ -833,7 +928,7 @@ class Lab(
             if case in self._loaded_candidates or case in missing: continue
             missing.add(case)
             for predicate,value in attrs.items():
-                facts.append(f'(: fact_{case}_{predicate} ({predicate.title()} {case} {json.dumps(value)}) (STV 1.0 1.0))')
+                facts.append(f'(: fact_{case}_{predicate} ({predicate.title()} {case} {self._metta_string(value)}) (STV 1.0 1.0))')
         cache_limit=int(self.config.get(
             "max_proof_cache_entries",DEFAULT_MAX_PROOF_CACHE_ENTRIES
         ))
@@ -917,7 +1012,7 @@ class Lab(
                 )
             roots.add((rule_id,channel))
             statement_ids.update((rule_id,variant_id,decision_id))
-            terms=[f'({predicate.title()} $case {json.dumps(value)})'
+            terms=[f'({predicate.title()} $case {self._metta_string(value)})'
                    for predicate,value in premises]
             premise=terms[0] if len(terms)==1 else f"(And {' '.join(terms)})"
             ctv=(f'(CTV (STV {rule["strength"]} {rule["confidence"]}) '
@@ -1062,7 +1157,7 @@ class Lab(
             for index,(predicate,value) in enumerate(premises,1):
                 facts.append(
                     f'(: fact_{template}_{index}_{predicate} '
-                    f'({predicate.title()} {template} {json.dumps(value)}) '
+                    f'({predicate.title()} {template} {self._metta_string(value)}) '
                     '(STV 1.0 1.0))'
                 )
             pending_loaded.add(loaded_key)
@@ -1246,7 +1341,8 @@ class Lab(
     def event(self,user,article,action,context=None,impression=None,*,
               feed_session=None,queue_revision=None,feed_position=None):
         if user not in self.data["users"] or str(article) not in self._articles: raise ValueError("unknown user or article")
-        if action not in {"click","skip","like","complete"}: raise ValueError("invalid action")
+        observed_action=action
+        action=self._canonical_action(action)
         protocol_values=(feed_session,queue_revision,feed_position)
         protocol_supplied=any(value is not None for value in protocol_values)
         if protocol_supplied and not all(value is not None for value in protocol_values):
@@ -1298,6 +1394,8 @@ class Lab(
         )
         attrs=self.contextual_features(user,self.article(article),context if isinstance(context,dict) else None)
         event={"user":user,"article":str(article),"action":action,**attrs}
+        if self._target_mapping is not None:
+            event["observed_action"]=observed_action
         recorded_context=dict(attrs)
         for proof_field,references in relational_references.items():
             event[proof_field]=list(references)

@@ -1,6 +1,7 @@
 """Parse fpMiner output into ranking rules."""
 from __future__ import annotations
 
+import json
 import re
 
 
@@ -40,11 +41,12 @@ def balanced_forms(text, head="supportOf"):
 
 def parse_rules(raw, limit=None, features=FEATURES):
     clause_re = re.compile(
-        r'\((' + "|".join((*features, "engagement")) + r')\s+[^\s()]+\s+"([^"]+)"\)'
+        r'\((' + "|".join(re.escape(name) for name in (*features, "engagement"))
+        + r')\s+[^\s()]+\s+("(?:\\.|[^"\\])*")\)'
     )
     unique = {}
     for form in balanced_forms(" ".join(raw)):
-        clauses = clause_re.findall(form)
+        clauses = [(predicate, json.loads(value)) for predicate, value in clause_re.findall(form)]
         target = next((v for p, v in clauses if p == "engagement"), None)
         premises = tuple((p, v) for p, v in clauses if p in features)
         tvs = STV_RE.findall(form); support = re.search(r"\)\s+(\d+)\)$", form)

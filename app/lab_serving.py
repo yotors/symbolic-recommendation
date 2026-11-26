@@ -310,6 +310,8 @@ def make_serving_mixin(
 
         def contextual_features(self,user,article,context=None,
                                 history_workspace=None,needed=None):
+            if context:
+                self._validate_declared_context(context)
             # A persisted pre-impression snapshot is authoritative, including
             # missing values. Never fill its absent evidence from a later live
             # profile: that can import future history into cold-start replay.
@@ -325,15 +327,16 @@ def make_serving_mixin(
                 )
             if context:
                 attrs.update({
-                    key:str(context[key])[:200] for key in CONTEXT_FEATURES
+                    key:str(context[key])[:200] for key in self._context_features
                     if key in context and context[key] not in (None,"","unknown")
                     and (not key.startswith("rel_")
                          or self.config.get("relational_evidence_mode")=="chained")
                 })
             return {key:str(value) for key,value in attrs.items()
-                    if key in CONTEXT_FEATURES and value not in (None,"","unknown")}
+                    if key in self._context_features and value not in (None,"","unknown")}
 
         def event_features(self,event):
+            self._validate_declared_context(event)
             # Dataset adapters persist the exact pre-outcome context on each replay
             # event.  Recomputing it from the user's latest profile is both
             # temporally wrong and, for a large corpus, needlessly expensive.
@@ -351,13 +354,13 @@ def make_serving_mixin(
                     "format":article.get("format",article.get("subcategory","article")),
                 }
                 attrs.update({
-                    key:str(event[key])[:200] for key in CONTEXT_FEATURES
+                    key:str(event[key])[:200] for key in self._context_features
                     if key in event and event[key] not in (None,"","unknown")
                     and (not key.startswith("rel_")
                          or self.config.get("relational_evidence_mode")=="chained")
                 })
                 return {key:str(value) for key,value in attrs.items()
-                        if key in CONTEXT_FEATURES and value not in (None,"","unknown")}
+                        if key in self._context_features and value not in (None,"","unknown")}
             return self.contextual_features(
                 event["user"],self.article(event["article"]),event
             )
@@ -1312,7 +1315,7 @@ def make_serving_mixin(
             # fields that are not in the rule vocabulary must not create a new
             # candidate identity (and therefore a new PeTTa query) for every
             # impression.
-            active=set(FEATURE_PROFILES[self.config["feature_profile"]])
+            active=set(self._point_feature_names())
             needed=self._serving_candidate_features()
             # A persisted replay value is authoritative even when it is
             # ``unknown``. Derive only fields absent from the supplied historical

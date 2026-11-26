@@ -78,6 +78,7 @@ def _point_model(count=7):
 def _bare_lab(*,engine,aggregation="weighted",cache_limit=100):
     rules,shared,channels=_point_model()
     lab=object.__new__(Lab)
+    lab._metta_string_encoding="unicode"
     lab.config={
         "aggregation":aggregation,
         "query_batch_size":32,

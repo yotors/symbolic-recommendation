@@ -138,6 +138,7 @@ class RealPeTTaVariantIsolationTest(unittest.TestCase):
     def test_alpha_normalized_channel_proofs_equal_direct_grounded_proofs(self):
         """Exhaust the two-rule activation lattice in the real reasoner."""
         lab = object.__new__(Lab)
+        lab._metta_string_encoding = "unicode"
         lab.config = {
             "query_batch_size": 32,
             "pair_aggregation": "proof_margin",
@@ -239,6 +240,7 @@ class RealPeTTaVariantIsolationTest(unittest.TestCase):
         }
         rule["proof_factorization"] = _factorization_contract(rule, variant)
         lab = object.__new__(Lab)
+        lab._metta_string_encoding = "unicode"
         lab.config = {"query_batch_size": 8, "pair_aggregation": "proof_margin",
                       "pair_chain_steps": 12, "pair_margin_transform": "linear",
                       "pair_margin_power": 1.0}
@@ -307,6 +309,7 @@ class _FailingEngine(_RecordingEngine):
 
 def _bare_lab(aggregation="proof_margin"):
     lab = object.__new__(Lab)
+    lab._metta_string_encoding = "unicode"
     lab.config = {
         "query_batch_size": 32,
         "pair_aggregation": aggregation,

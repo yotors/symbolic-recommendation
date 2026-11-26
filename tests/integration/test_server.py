@@ -22,6 +22,10 @@ class ChampionServerTest(unittest.TestCase):
             for rule in self.lab.mined_rules
         ))
         self.assertIsNotNone(self.lab.engine.pid)
+        self.assertFalse(any(
+            predicate=="pair_recent_empirical_ctr"
+            for rule in self.lab.pair_rules for predicate,_value in rule["premises"]
+        ))
 
     def test_architecture_is_fixed_but_bounded_parameters_are_configurable(self):
         configured=self.lab.configure({"min_support":3,"top_k":4})
@@ -54,8 +58,26 @@ class ChampionServerTest(unittest.TestCase):
         )
         self.assertEqual(
             result["config"]["pair_feature_profile"],
-            "llm_conditional_quantile",
+            "llm_conditional_quantile_causal_popularity",
         )
+
+    def test_momentum_is_mined_and_proved_when_observed(self):
+        data=fixture()
+        # Controlled test observations make the intended pattern identifiable.
+        for event in data["events"]:
+            event["recent_empirical_ctr"]=0.8 if event["action"]=="click" else 0.1
+        lab=Lab(data=data,config={"min_support":2,"pair_min_support":2,
+                                  "max_rules":8,"pair_max_rules":8})
+        self.addCleanup(lab.close)
+        rules=[r for r in lab.pair_rules
+               if ("pair_recent_empirical_ctr","left") in r["premises"]]
+        self.assertTrue(rules)
+        lab.score("u1",candidates=["n1","n4"],contexts={
+            "n1":{"recent_empirical_ctr":0.8},
+            "n4":{"recent_empirical_ctr":0.1},
+        })
+        dependencies={r.get("dependency_id",r["id"]) for r in rules}
+        self.assertTrue(dependencies & set(lab._pair_proof_origins.values()))
 
     def test_feedback_updates_and_reranks_the_same_session(self):
         page=self.lab.feed_page("u1",limit=3)

@@ -77,7 +77,7 @@ class PairPreparationTest(unittest.TestCase):
                     self.lab._reverse_pair_features(forward),explicit
                 )
 
-    def test_causal_popularity_is_an_explicit_challenger(self):
+    def test_causal_popularity_extends_the_original_feature_set(self):
         self.assertTrue(
             set(CAUSAL_POPULARITY_PAIR_FEATURES).isdisjoint(
                 CHAMPION_PAIR_FEATURES
@@ -89,6 +89,22 @@ class PairPreparationTest(unittest.TestCase):
             ]),
             set(CHAMPION_PAIR_FEATURES) | set(CAUSAL_POPULARITY_PAIR_FEATURES),
         )
+
+    def test_popularity_comparison_preserves_missing_evidence(self):
+        feature = {"pair_recent_empirical_ctr"}
+        left, right = {"recent_empirical_ctr": 0.2}, {"recent_empirical_ctr": 0.1}
+        self.assertEqual(self.lab._pair_features(left, right, {}, {}, needed=feature)["pair_recent_empirical_ctr"], "left")
+        self.assertEqual(self.lab._pair_features(right, left, {}, {}, needed=feature)["pair_recent_empirical_ctr"], "right")
+        self.assertEqual(self.lab._pair_features({}, {}, {}, {}, needed=feature)["pair_recent_empirical_ctr"], "unknown")
+
+    def test_recent_and_long_affinity_share_one_dependency(self):
+        recent = {"premises": [("pair_recent_affinity", "left")]}
+        long = {"premises": [("pair_long_affinity", "left")]}
+        self.assertTrue(self.lab._pair_rules_share_dependency(recent, long))
+        feature = {"pair_recent_affinity"}
+        left, right = {"recent_affinity": "high"}, {"recent_affinity": "low"}
+        self.assertEqual(self.lab._pair_features(left, right, {}, {}, needed=feature)["pair_recent_affinity"], "left")
+        self.assertEqual(self.lab._pair_features(right, left, {}, {}, needed=feature)["pair_recent_affinity"], "right")
 
     def test_proof_channel_profile_excludes_query_and_enclosing_total(self):
         raw={

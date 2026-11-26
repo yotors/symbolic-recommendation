@@ -13,20 +13,18 @@ from collections import Counter, OrderedDict
 
 from ..app.async_mining import MiningSnapshot
 from ..app.reasoner import IsolatedPeTTaChainer
-from ..core.ctv_calibration import (
-    DEFAULT_EVIDENCE_K as CTV_EVIDENCE_K_DEFAULT,
-    CTVObservation, calibrate_ctv, reencode_ctv_confidence,
-)
+from ..core.ctv_calibration import DEFAULT_EVIDENCE_K as CTV_EVIDENCE_K_DEFAULT
 from ..core.symbolic import QuantileNumericEvidence
 from ..features.llm_workspace import LLM_NUMERIC_FEATURES
 from .conditional_model import (
     ConditionalMiningConfig, FpMinerUnary,
 )
 from .petta_calibration import calibrate_point_rules, update_point_rules
+from .petta_pair_calibration import PairCalibrationWorkspace
 from .petta_conditional_mining import mine_petta_conditional_patterns
 from .retention import retain_complete_units
 from .rule_parser import (
-    POSITIVE, parse_rules,
+    FEATURES, POSITIVE, parse_rules,
 )
 
 
@@ -55,6 +53,7 @@ def make_model_lifecycle_mixin(
     PAIR_STABLE_DOMINANCE_SOURCES,
     RELATIONAL_PROOF_FIELDS,
     SERVING_MODEL_SCHEMA,
+    SERVING_MODEL_SCHEMA_LEGACY,
     _pair_feature_execution_plan,
 ):
     class ModelLifecycleMixin:
@@ -606,16 +605,6 @@ def make_model_lifecycle_mixin(
                                for case in discovery_cases]
             bounded_population=[{**case,"attrs":self._bounded_pair_features(case["attrs"])}
                                 for case in population_cases]
-            predicate_comparability={}
-            for feature in PAIR_FEATURES:
-                comparable=sum(
-                    str(case["attrs"].get(feature,"")).lower() in {"left","right"}
-                    or str(case["attrs"].get(feature,"")).lower().startswith(("left_q","right_q"))
-                    for case in bounded_population
-                )
-                if comparable:
-                    predicate_comparability[feature]=comparable/len(bounded_population)
-
             workspace_sync=[]; workspace_plans=set()
             def sync_space(selected_features,depth,cases,case_policy):
                 workspace_cases={}
@@ -635,7 +624,7 @@ def make_model_lifecycle_mixin(
                                 continue
                             facts.append(
                                 f'({predicate} {case_id} '
-                                f'{json.dumps(case["attrs"][predicate])})'
+                                f'{self._metta_string(case["attrs"][predicate])})'
                             )
                     outcome="click" if case["positive"] else "skip"
                     facts.append(f'(engagement {case_id} {json.dumps(outcome)})')
@@ -784,7 +773,7 @@ def make_model_lifecycle_mixin(
                                 "left_known","right_known"}):
                             values.append("ConditionalMissing")
                         else:
-                            values.append(json.dumps(value))
+                            values.append(self._metta_string(value))
                     outcome="click" if case["positive"] else "skip"
                     conditional_cases[case["case_id"]]=(f'(conditional-case '
                         f'{case["case_id"]} '
@@ -919,221 +908,148 @@ def make_model_lifecycle_mixin(
             n=len(bounded_population); wins=sum(case["positive"] for case in bounded_population)
             base_rate=wins/n if n else 0.5
             impression_macro=True
-            unavailable_evidence={"incomparable","unknown","left_known","right_known"}
-            def rule_applicable(case,premises):
-                """True only when every premise family is observed for this pair."""
-                return all(
-                    case["attrs"].get(predicate) is not None
-                    and str(case["attrs"].get(predicate)).lower()
-                        not in unavailable_evidence
-                    for predicate,_value in premises
-                )
             calibrated=[]
-            for rule in rules:
-                matched={index for index,case in enumerate(bounded_population)
-                         if all(case["attrs"].get(predicate)==value
-                                for predicate,value in rule["premises"])}
-                antecedent_total=len(matched)
-                joint=sum(bounded_population[index]["positive"] for index in matched)
-                outside=n-antecedent_total; outside_joint=wins-joint
-                raw_pair_strength=(joint/antecedent_total
-                                   if antecedent_total else 0.0)
-                strength=raw_pair_strength
-                raw_selection_k=float(self.config["pair_rule_selection_k"])
-                selection_count_confidence=(
-                    antecedent_total/(antecedent_total+raw_selection_k)
-                    if antecedent_total else 0.0
-                )
-                # PeTTa's tv_formulas.metta decodes every confidence with K=800.
-                # Encode actual evidence using that same invariant at the boundary.
-                count_confidence=(
-                    antecedent_total/(antecedent_total+CTV_EVIDENCE_K_DEFAULT)
-                    if antecedent_total else 0.0
-                )
-                # In an orientation-balanced pair workspace a directional premise
-                # can match at most one of the two orientations.  Its comparable
-                # coverage is therefore 2n_r/n.  Treat that portability/reliability
-                # as host-side selection reliability: a rule that only decides a
-                # small exceptional slice must not displace an equally accurate
-                # rule that orders most production candidates. Coverage must not be
-                # folded into the CTV confidence that PeTTa decodes as evidence.
-                directional_predicates=[
-                    predicate for predicate,_value in rule["premises"]
-                    if predicate in predicate_comparability
-                ]
-                if directional_predicates:
-                    jointly_comparable=sum(
-                        all(
-                            str(case["attrs"].get(predicate,"")).lower()
-                            in {"left","right"}
-                            or str(case["attrs"].get(predicate,"")).lower().startswith(
-                                ("left_q","right_q")
-                            )
-                            for predicate in directional_predicates
+            calibration_started=time.perf_counter()
+            selection_context=[target_min_support, float(self.config["pair_min_effect"]),
+                [(rule["premises"],rule.get("scoped_categorical_prior") is True) for rule in rules]]
+            with PairCalibrationWorkspace(
+                self.petta, bounded_population, rules,
+                evidence_k=float(self.config["pair_rule_selection_k"]),
+                previous=getattr(self,"_pair_calibration_cache",None),
+                selection_context=selection_context,
+            ) as pair_calibration:
+                for rule in rules:
+                    calibration, petta_calibration, fold_calibrations, matched_counts=pair_calibration.calibrate(
+                        rule, float(self.config["pair_rule_selection_k"])
+                    )
+                    joint, matched_negative=matched_counts
+                    antecedent_total=joint+matched_negative
+                    raw_pair_strength=(joint/antecedent_total if antecedent_total else 0.0)
+                    raw_selection_k=float(self.config["pair_rule_selection_k"])
+                    selection_count_confidence=(
+                        antecedent_total/(antecedent_total+raw_selection_k)
+                        if antecedent_total else 0.0
+                    )
+                    count_confidence=(
+                        antecedent_total/(antecedent_total+CTV_EVIDENCE_K_DEFAULT)
+                        if antecedent_total else 0.0
+                    )
+                    strength=calibration.positive.strength
+                    negative_strength=calibration.negative.strength
+                    calibrated_base_rate=calibration.applicable_target_base_rate
+                    selection_confidence=calibration.positive.confidence
+                    confidence=petta_calibration.positive.confidence
+                    negative_confidence=petta_calibration.negative.confidence
+                    activation_coverage=calibration.activation.weighted_fraction
+                    is_scoped_categorical=rule.get("scoped_categorical_prior") is True
+                    effect=strength-calibrated_base_rate; specificity=len(rule["premises"])
+                    fold_effects=[]
+                    fold_supports=[]
+                    fold_effective_impressions=[]
+                    for fold_calibration in fold_calibrations:
+                        if fold_calibration is None: continue
+                        fold_support=fold_calibration.positive.weighted_support
+                        fold_effective=fold_calibration.positive.effective_impressions
+                        macro_fold_min=target_min_support/3.0
+                        if fold_support<max(1.0,macro_fold_min):
+                            continue
+                        fold_base=fold_calibration.applicable_target_base_rate
+                        fold_strength=fold_calibration.positive.strength
+                        fold_effects.append(fold_strength-fold_base)
+                        fold_supports.append(fold_support)
+                        fold_effective_impressions.append(fold_effective)
+                    required_folds=3 if is_scoped_categorical else 2
+                    stable_effect=(min(fold_effects)
+                                   if len(fold_effects)>=required_folds else -1.0)
+                    uses_impression_support=True
+                    calibrated_support=(
+                        calibration.positive.weighted_support
+                        if uses_impression_support and calibration is not None
+                        else antecedent_total
+                    )
+                    required_support=target_min_support
+                    mined_support=rule["support"]
+                    ctv_calibration_audit=None
+                    selection_calibration_audit=None
+                    if calibration is not None and petta_calibration is not None:
+                        selection_calibration_audit=calibration.as_dict()
+                        selection_calibration_audit["confidence_role"]=(
+                            "host_rule_selection_only_not_petta_stv"
                         )
-                        for case in bounded_population
-                    )
-                    activation_coverage=jointly_comparable/n if n else 0.0
-                else:
-                    activation_coverage=(
-                                     (min(1.0,2.0*antecedent_total/n) if n else 0.0))
-                confidence=count_confidence
-                selection_confidence=(
-                    selection_count_confidence*activation_coverage
-                )
-                negative_strength=outside_joint/outside if outside else base_rate
-                negative_confidence=(outside/(outside+CTV_EVIDENCE_K_DEFAULT)
-                                     if outside else 0.0)
-                calibration=None
-                petta_calibration=None
-                calibrated_base_rate=base_rate
-                is_scoped_categorical=rule.get("scoped_categorical_prior") is True
-                calibration=calibrate_ctv((
-                    CTVObservation(
-                        impression_id=case["impression"],
-                        matched=index in matched,
-                        target=bool(case["positive"]),
-                        applicable=rule_applicable(case,rule["premises"]),
-                        # ``population_cases`` is exhaustive even when the
-                        # discovery pass sampled opponents.  The stored weight
-                        # is label-independent and sums to one per impression.
-                        weight=float(case["search_weight"]),
-                    )
-                    for index,case in enumerate(bounded_population)
-                ), evidence_k=float(self.config["pair_rule_selection_k"]),
-                   rule_kind="pair_preference")
-                petta_calibration=reencode_ctv_confidence(
-                    calibration,evidence_k=CTV_EVIDENCE_K_DEFAULT
-                )
-                strength=calibration.positive.strength
-                negative_strength=calibration.negative.strength
-                calibrated_base_rate=calibration.applicable_target_base_rate
-                selection_confidence=calibration.positive.confidence
-                confidence=petta_calibration.positive.confidence
-                negative_confidence=petta_calibration.negative.confidence
-                activation_coverage=calibration.activation.weighted_fraction
-
-                effect=strength-calibrated_base_rate; specificity=len(rule["premises"])
-                fold_effects=[]
-                fold_supports=[]
-                fold_effective_impressions=[]
-                for fold in range(3):
-                    fold_population=[index for index,case in enumerate(bounded_population)
-                                     if case["temporal_fold"]==fold]
-                    fold_matches=matched.intersection(fold_population)
-                    if not fold_population: continue
-                    fold_calibration=calibrate_ctv((
-                        CTVObservation(
-                            impression_id=bounded_population[index]["impression"],
-                            matched=index in fold_matches,
-                            target=bool(bounded_population[index]["positive"]),
-                            applicable=rule_applicable(
-                                bounded_population[index],rule["premises"]
-                            ),
-                            weight=float(
-                                bounded_population[index]["search_weight"]
-                            ),
+                        ctv_calibration_audit=petta_calibration.as_dict()
+                        # Some experimental modes preserve raw conditional strengths
+                        # or a raw unmatched branch. Record the exact CTV compiled for
+                        # PeTTa, not merely the population object it was derived from.
+                        ctv_calibration_audit["positive"]["strength"]=strength
+                        ctv_calibration_audit["positive"]["confidence"]=confidence
+                        ctv_calibration_audit["negative"]["strength"]=negative_strength
+                        ctv_calibration_audit["negative"]["confidence"]=negative_confidence
+                        ctv_calibration_audit["confidence_role"]=(
+                            "petta_stv_evidence_encoded_with_fixed_k800"
                         )
-                        for index in fold_population
-                    ), evidence_k=float(self.config["pair_rule_selection_k"]),
-                       rule_kind="pair_preference_fold")
-                    fold_support=fold_calibration.positive.weighted_support
-                    fold_effective=fold_calibration.positive.effective_impressions
-                    macro_fold_min=target_min_support/3.0
-                    if fold_support<max(1.0,macro_fold_min):
-                        continue
-                    fold_base=fold_calibration.applicable_target_base_rate
-                    fold_strength=fold_calibration.positive.strength
-
-                    fold_effects.append(fold_strength-fold_base)
-                    fold_supports.append(fold_support)
-                    fold_effective_impressions.append(fold_effective)
-                required_folds=3 if is_scoped_categorical else 2
-                stable_effect=(min(fold_effects)
-                               if len(fold_effects)>=required_folds else -1.0)
-                uses_impression_support=True
-                calibrated_support=(
-                    calibration.positive.weighted_support
-                    if uses_impression_support and calibration is not None
-                    else antecedent_total
-                )
-                required_support=target_min_support
-                mined_support=rule["support"]
-                ctv_calibration_audit=None
-                selection_calibration_audit=None
-                if calibration is not None and petta_calibration is not None:
-                    selection_calibration_audit=calibration.as_dict()
-                    selection_calibration_audit["confidence_role"]=(
-                        "host_rule_selection_only_not_petta_stv"
+                    rule.update(
+                        strength=strength,confidence=confidence,
+                        selection_confidence=selection_confidence,
+                        raw_pair_strength=raw_pair_strength,
+                        count_confidence=count_confidence,
+                        selection_count_confidence=selection_count_confidence,
+                        activation_coverage=activation_coverage,support=joint,
+                        mined_support=mined_support,
+                        antecedent_support=antecedent_total,joint_support=joint,
+                        negative_strength=negative_strength,negative_confidence=negative_confidence,
+                        lift=(strength/calibrated_base_rate if calibrated_base_rate else 0.0),effect=effect,
+                        ctv_calibration=ctv_calibration_audit,
+                        selection_calibration=selection_calibration_audit,
+                        petta_evidence_k=CTV_EVIDENCE_K_DEFAULT,
+                        pair_rule_selection_k=float(
+                            self.config["pair_rule_selection_k"]
+                        ),
+                        ctv_estimation_mode="impression_macro_kish",
+                        confidence_basis=(
+                            "petta_kish_effective_impressions_k800"
+                        ),
+                        selection_confidence_basis=(
+                            "kish_effective_impressions_with_pair_rule_selection_k"
+                            if calibration is not None else
+                            "raw_pair_count_with_pair_rule_selection_k_times_activation_coverage"
+                        ),
+                        calibration_base_rate=calibrated_base_rate,
+                        temporal_fold_effects=[round(value,8) for value in fold_effects],
+                        temporal_fold_weighted_supports=[round(value,8)
+                                                         for value in fold_supports],
+                        temporal_fold_kish_effective_impressions=[round(value,8)
+                                                                  for value in fold_effective_impressions],
+                        required_temporal_folds=required_folds,
+                        calibrated_support=calibrated_support,
+                        ctv_support=calibrated_support,
+                        calibrated_support_unit=(
+                            "equal_impression_weighted_activation_mass"
+                            if uses_impression_support else "raw_oriented_pair_case"
+                        ),
+                        ctv_support_unit=(
+                            "equal_impression_weighted_activation_mass"
+                            if uses_impression_support else "raw_oriented_pair_case"
+                        ),
+                        required_calibrated_support=required_support,
+                        stable_effect=stable_effect,
+                        # Balanced orientations make 2p-1 an anti-symmetric learned
+                        # vote margin.  It is later counted only when PeTTaChainer
+                        # proves this mined rule for the grounded pair.
+                        vote_weight=max(0.0,2.0*strength-1.0),
+                        specificity=specificity,
+                        quality=max(0.0,stable_effect)*selection_confidence
+                                *math.log1p(calibrated_support)
+                                *(1+0.2*(specificity-1)),
                     )
-                    ctv_calibration_audit=petta_calibration.as_dict()
-                    # Some experimental modes preserve raw conditional strengths
-                    # or a raw unmatched branch. Record the exact CTV compiled for
-                    # PeTTa, not merely the population object it was derived from.
-                    ctv_calibration_audit["positive"]["strength"]=strength
-                    ctv_calibration_audit["positive"]["confidence"]=confidence
-                    ctv_calibration_audit["negative"]["strength"]=negative_strength
-                    ctv_calibration_audit["negative"]["confidence"]=negative_confidence
-                    ctv_calibration_audit["confidence_role"]=(
-                        "petta_stv_evidence_encoded_with_fixed_k800"
-                    )
-                rule.update(
-                    strength=strength,confidence=confidence,
-                    selection_confidence=selection_confidence,
-                    raw_pair_strength=raw_pair_strength,
-                    count_confidence=count_confidence,
-                    selection_count_confidence=selection_count_confidence,
-                    activation_coverage=activation_coverage,support=joint,
-                    mined_support=mined_support,
-                    antecedent_support=antecedent_total,joint_support=joint,
-                    negative_strength=negative_strength,negative_confidence=negative_confidence,
-                    lift=(strength/calibrated_base_rate if calibrated_base_rate else 0.0),effect=effect,
-                    ctv_calibration=ctv_calibration_audit,
-                    selection_calibration=selection_calibration_audit,
-                    petta_evidence_k=CTV_EVIDENCE_K_DEFAULT,
-                    pair_rule_selection_k=float(
-                        self.config["pair_rule_selection_k"]
-                    ),
-                    ctv_estimation_mode="impression_macro_kish",
-                    confidence_basis=(
-                        "petta_kish_effective_impressions_k800"
-                    ),
-                    selection_confidence_basis=(
-                        "kish_effective_impressions_with_pair_rule_selection_k"
-                        if calibration is not None else
-                        "raw_pair_count_with_pair_rule_selection_k_times_activation_coverage"
-                    ),
-                    calibration_base_rate=calibrated_base_rate,
-                    temporal_fold_effects=[round(value,8) for value in fold_effects],
-                    temporal_fold_weighted_supports=[round(value,8)
-                                                     for value in fold_supports],
-                    temporal_fold_kish_effective_impressions=[round(value,8)
-                                                              for value in fold_effective_impressions],
-                    required_temporal_folds=required_folds,
-                    calibrated_support=calibrated_support,
-                    ctv_support=calibrated_support,
-                    calibrated_support_unit=(
-                        "equal_impression_weighted_activation_mass"
-                        if uses_impression_support else "raw_oriented_pair_case"
-                    ),
-                    ctv_support_unit=(
-                        "equal_impression_weighted_activation_mass"
-                        if uses_impression_support else "raw_oriented_pair_case"
-                    ),
-                    required_calibrated_support=required_support,
-                    stable_effect=stable_effect,
-                    # Balanced orientations make 2p-1 an anti-symmetric learned
-                    # vote margin.  It is later counted only when PeTTaChainer
-                    # proves this mined rule for the grounded pair.
-                    vote_weight=max(0.0,2.0*strength-1.0),
-                    specificity=specificity,coverage=matched,
-                    quality=max(0.0,stable_effect)*selection_confidence
-                            *math.log1p(calibrated_support)
-                            *(1+0.2*(specificity-1)),
-                )
-                if (calibrated_support>=required_support and effect>0
-                        and stable_effect>=float(self.config["pair_min_effect"])):
-                    calibrated.append(rule)
+                    if (calibrated_support>=required_support and effect>0
+                            and stable_effect>=float(self.config["pair_min_effect"])):
+                        rule["coverage"]=pair_calibration.coverage(rule)
+                        if len(rule["coverage"])!=antecedent_total:
+                            raise RuntimeError("Pair coverage does not match grouped support")
+                        calibrated.append(rule)
+                self._pair_calibration_cache=pair_calibration.snapshot()
+                calibration_cache_hit=pair_calibration.cache_hit
+            calibration_seconds=time.perf_counter()-calibration_started
             def selection_quality(rule):
                 return rule["quality"]
             calibrated.sort(key=lambda rule:(-selection_quality(rule),
@@ -1294,7 +1210,7 @@ def make_model_lifecycle_mixin(
             isolate_variants=True
             for rule in selected:
                 rule.setdefault("source","recommendation/miner/fpMiner.metta")
-                terms=[f'({predicate.title()} $pair {json.dumps(value)})'
+                terms=[f'({predicate.title()} $pair {self._metta_string(value)})'
                        for predicate,value in rule["premises"]]
                 premise=terms[0] if len(terms)==1 else f"(And {' '.join(terms)})"
                 proof_strength=rule.get("proof_strength",rule["strength"])
@@ -1447,6 +1363,12 @@ def make_model_lifecycle_mixin(
                 # No held-out outcomes participate in this training-population
                 # estimate.
                 "full_population_ctv_estimation":True,
+                "pair_calibration":{
+                    "runtime":"PeTTa grouped impression-macro CTV",
+                    "cache_hit":calibration_cache_hit,
+                    "seconds":round(calibration_seconds,6),
+                    "population_fingerprint":self._pair_calibration_cache["fingerprint"],
+                },
                 "discovery_sample":{
                     "purpose":"rule_structure_discovery_only",
                     "oriented_pair_cases":len(bounded_discovery),
@@ -1540,7 +1462,8 @@ def make_model_lifecycle_mixin(
             serving replica starts clean from one auditable model version.
             """
             payload={
-                "schema":SERVING_MODEL_SCHEMA,
+                "schema":(SERVING_MODEL_SCHEMA_LEGACY if self._metta_string_encoding=="legacy_ascii"
+                          else SERVING_MODEL_SCHEMA),
                 "source_rule_version":int(self.version),
                 "symbolic_only":bool(self.symbolic_only),
                 "config":copy.deepcopy(self.config),
@@ -1569,6 +1492,11 @@ def make_model_lifecycle_mixin(
                 "click_base_rate":float(self._click_base_rate),
                 "tie_break_stats":copy.deepcopy(self._tie_break_stats),
             }
+            if self._metta_string_encoding!="legacy_ascii":
+                payload["metta_string_encoding"]=self._metta_string_encoding
+                payload["declared_context_features"]=list(self._declared_context_features)
+                payload["target_mapping"]=self._target_mapping
+                payload["recommendation_schema_id"]=self._recommendation_schema_id
             return {
                 **payload,
                 "model_sha256":self._serving_model_digest(payload),
@@ -1576,8 +1504,23 @@ def make_model_lifecycle_mixin(
 
         def _load_serving_model(self,model):
             """Validate and install a frozen model without rerunning fpMiner."""
-            if not isinstance(model,dict) or model.get("schema")!=SERVING_MODEL_SCHEMA:
+            if not isinstance(model,dict) or model.get("schema") not in {SERVING_MODEL_SCHEMA_LEGACY,SERVING_MODEL_SCHEMA}:
                 raise ValueError("unsupported serving model schema")
+            expected_encoding=("legacy_ascii" if model["schema"]==SERVING_MODEL_SCHEMA_LEGACY else "unicode")
+            actual_encoding=(model.get("metta_string_encoding",expected_encoding)
+                             if model["schema"]==SERVING_MODEL_SCHEMA_LEGACY
+                             else model.get("metta_string_encoding"))
+            if (actual_encoding!=expected_encoding
+                    or self._metta_string_encoding!=expected_encoding):
+                raise ValueError("unsupported serving model string encoding")
+            model_features=model.get("declared_context_features",[])
+            if (not isinstance(model_features,list)
+                    or model_features!=list(self._declared_context_features)):
+                raise ValueError("serving model feature schema does not match the data")
+            if model.get("target_mapping")!=self._target_mapping:
+                raise ValueError("serving model target mapping does not match the data")
+            if model.get("recommendation_schema_id")!=self._recommendation_schema_id:
+                raise ValueError("serving model schema_id does not match the data")
             payload={key:value for key,value in model.items()
                      if key!="model_sha256"}
             expected=self._serving_model_digest(payload)
@@ -1609,6 +1552,10 @@ def make_model_lifecycle_mixin(
                         rule.get("premises"),list):
                     raise ValueError("serving model contains an invalid rule")
                 rule["premises"]=[tuple(item) for item in rule["premises"]]
+            if (model["schema"]==SERVING_MODEL_SCHEMA
+                    and any(predicate not in self._point_feature_names()
+                            for rule in point_rules for predicate,_value in rule["premises"])):
+                raise ValueError("serving model point rules exceed its feature schema")
             source_fields=(
                 "compiled_point_rules","compiled_point_channels",
                 "compiled_pair_rules",
@@ -1993,6 +1940,7 @@ def make_model_lifecycle_mixin(
                 self._closed=True
                 coordinator=self._background_mining
                 engine=self.engine
+                self._pair_calibration_cache=None
                 candidate_executor=getattr(
                     self,"_candidate_feature_executor",None
                 )
@@ -2090,7 +2038,7 @@ def make_model_lifecycle_mixin(
             training_events=[event for _case_id,event in training_cases]
             raw_rows=[(case_id,event,self.event_features(event))
                       for case_id,event in training_cases]
-            selected_profile=FEATURE_PROFILES[self.config["feature_profile"]]
+            selected_profile=self._point_feature_names()
             value_counts={feature:Counter(attrs.get(feature)
                                           for _case_id,_event,attrs in raw_rows
                                           if feature in attrs)
@@ -2116,7 +2064,7 @@ def make_model_lifecycle_mixin(
                     for predicate in selected_features:
                         if predicate in attrs:
                             facts.append(
-                                f'({predicate} {case} {json.dumps(attrs[predicate])})'
+                                f'({predicate} {case} {self._metta_string(attrs[predicate])})'
                             )
                     facts.append(f'(engagement {case} {json.dumps(outcome)})')
                     workspace_cases[case]=tuple(facts)
@@ -2141,7 +2089,7 @@ def make_model_lifecycle_mixin(
                 )
                 raw.extend(mined.output)
                 fpminer_incremental.append(mined.audit.as_dict())
-            rules=parse_rules([str(v) for v in raw])
+            rules=parse_rules([str(v) for v in raw],features=tuple(dict.fromkeys((*FEATURES,*self._declared_context_features))))
             target_search=None
             if not rules: raise RuntimeError("MeTTa miner produced no usable rules")
             self.mined_output=[str(v) for v in raw]
@@ -2153,7 +2101,7 @@ def make_model_lifecycle_mixin(
                 case=f"point_population_{event_index}"
                 attrs=self._bounded_features(self.event_features(event))
                 facts=[
-                    f'({predicate} {case} {json.dumps(attrs[predicate])})'
+                    f'({predicate} {case} {self._metta_string(attrs[predicate])})'
                     for predicate in active_features if predicate in attrs
                 ]
                 outcome="click" if event["action"] in POSITIVE else "skip"
@@ -2289,7 +2237,7 @@ def make_model_lifecycle_mixin(
             rule_sources=[]; point_channel_sources=[]; point_compiled_ids=set()
             for index,rule in enumerate(rules,1):
                 rule["id"]=f"mined_{index}"
-                terms=[f'({p.title()} $case {json.dumps(v)})' for p,v in rule["premises"]]
+                terms=[f'({p.title()} $case {self._metta_string(v)})' for p,v in rule["premises"]]
                 premise=terms[0] if len(terms)==1 else f"(And {' '.join(terms)})"
                 ctv=f'(CTV (STV {rule["strength"]} {rule["confidence"]}) (STV {rule["negative_strength"]} {rule["negative_confidence"]}))'
                 shared_source=(
