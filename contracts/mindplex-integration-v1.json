@@ -1,29 +1,62 @@
 {
   "schema": "mindplex-integration-v1",
-  "status": "shadow_only",
+  "status": "guarded_backend_integration_not_live_feed",
   "flow": [
-    "An authenticated administrator calls the backend internal batch endpoint with userIds.",
-    "The backend forwards the bounded batch to an authenticated scorer.",
-    "The scorer fetches current bounded user, candidate, content and timestamped history data from the backend.",
-    "The scorer uses a frozen PeTTaChainer model to rank each complete slate.",
-    "The backend verifies each returned slate and atomically stores successful shadow runs."
+    "Fact derivation optionally coalesces reader activity into a delayed refresh, or an administrator submits an idempotent batch request.",
+    "The scheduler atomically groups due readers and leases at most two bounded batches per tick.",
+    "The scorer fetches bounded user, candidate, content and timestamped history data from the backend.",
+    "The frozen PeTTaChainer model ranks complete slates and the backend stores successful results with a lease fence.",
+    "An administrator can explicitly promote a fresh run only when its model hash is approved and its hydrated inputs still match.",
+    "The internal active-result endpoint rechecks freshness; the public recommendation feed remains unchanged."
   ],
   "backend": {
     "base_revision": "de5f990",
     "input_endpoint": "POST /internal/symbolic-recommendation/input",
-    "batch_endpoint": "POST /internal/symbolic-recommendation/score",
+    "batch_endpoint": "POST /internal/symbolic-recommendation/jobs",
     "batch_auth": "admin bearer JWT",
     "input_auth": "admin bearer JWT or dedicated hydration token",
-    "environment": ["KNOWLEDGE_DATABASE_URL", "RECOMMENDATION_HYDRATION_TOKEN", "RECOMMENDATION_SCORER_URL", "RECOMMENDATION_SCORER_TOKEN"],
-    "persistence": "symbolic_recommendation_runs, one ordered slate per successful user; not read by the public feed"
+    "environment": [
+      "KNOWLEDGE_DATABASE_URL",
+      "RECOMMENDATION_HYDRATION_TOKEN",
+      "RECOMMENDATION_SCORER_URL",
+      "RECOMMENDATION_SCORER_TOKEN",
+      "RECOMMENDATION_JOBS_ENABLED",
+      "RECOMMENDATION_AUTO_REFRESH_ENABLED",
+      "RECOMMENDATION_REFRESH_DELAY_SECONDS",
+      "RECOMMENDATION_APPROVED_MODEL_SHA256"
+    ],
+    "persistence": "Durable job, reader membership, shadow run, activity refresh and active pointer tables in the main database; the public feed does not read them.",
+    "job_endpoints": [
+      "POST /internal/symbolic-recommendation/jobs",
+      "GET /internal/symbolic-recommendation/jobs/:id",
+      "POST /internal/symbolic-recommendation/jobs/drain",
+      "POST /internal/symbolic-recommendation/jobs/:id/retry",
+      "GET /internal/symbolic-recommendation/jobs/health"
+    ],
+    "promotion_endpoints": [
+      "POST /internal/symbolic-recommendation/runs/:id/promote",
+      "GET /internal/symbolic-recommendation/users/:id/active"
+    ],
+    "retry_policy": "Three attempts, exponential 30-second retry delay, 180-second leases, per-job/user uniqueness, model-hash consistency, and an explicit admin retry for failed jobs.",
+    "refresh_policy": "Optional; default 600 seconds after the latest acknowledged user-fact change, coalesced per reader.",
+    "promotion_policy": "Explicit admin action, approved model hash, matching current inputs, 15-minute age limit and monotonic per-user promotion. Cross-database consistency remains best effort."
   },
   "scorer": {
     "entrypoint": "python -m recommendation.cli.mindplex_worker --model MODEL --backend-url URL",
     "endpoint": "POST /v1/batch",
     "authentication": "Bearer SYMBOLIC_SCORER_TOKEN, at least 32 UTF-8 bytes",
-    "environment": ["MINDPLEX_API_TOKEN", "SYMBOLIC_SCORER_TOKEN", "PETTA_PATH", "PYTHONPATH"],
+    "environment": [
+      "MINDPLEX_API_TOKEN",
+      "SYMBOLIC_SCORER_TOKEN",
+      "PETTA_PATH",
+      "PYTHONPATH"
+    ],
     "token_mapping": "MINDPLEX_API_TOKEN equals backend RECOMMENDATION_HYDRATION_TOKEN; SYMBOLIC_SCORER_TOKEN equals backend RECOMMENDATION_SCORER_TOKEN",
-    "limits": {"users_per_batch": 20, "candidates_per_user": 40, "history_views": 50},
+    "limits": {
+      "users_per_batch": 20,
+      "candidates_per_user": 40,
+      "history_views": 50
+    },
     "transport": "loopback HTTP for development; HTTPS required for non-loopback backend and scorer URLs"
   },
   "data_limits": [
@@ -34,9 +67,10 @@
     "MIND-trained model results are not validated Mindplex recommendation quality."
   ],
   "remaining": [
-    "Merge and deploy backend work and apply its generated migration through the normal pipeline.",
+    "Review and merge the uncommitted backend work and apply generated migrations through the normal pipeline.",
     "Validate a Mindplex-trained model and additional fact mapping on held-out Mindplex data.",
-    "Add durable scheduled jobs, retry idempotency, freshness checks and atomic model publication.",
-    "Validate feature coverage, operational load and expose an approved shadow result to the public feed."
+    "Wire an approved active run into the public feed with a stable pagination contract.",
+    "Address cross-database consistency, data coverage, retry operations, source-fact lag and integrated load testing.",
+    "Connect real historical slate/outcome snapshots to training and periodic global rule mining."
   ]
 }
