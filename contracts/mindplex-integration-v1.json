@@ -1,0 +1,42 @@
+{
+  "schema": "mindplex-integration-v1",
+  "status": "shadow_only",
+  "flow": [
+    "An authenticated administrator calls the backend internal batch endpoint with userIds.",
+    "The backend forwards the bounded batch to an authenticated scorer.",
+    "The scorer fetches current bounded user, candidate, content and timestamped history data from the backend.",
+    "The scorer uses a frozen PeTTaChainer model to rank each complete slate.",
+    "The backend verifies each returned slate and atomically stores successful shadow runs."
+  ],
+  "backend": {
+    "base_revision": "de5f990",
+    "input_endpoint": "POST /internal/symbolic-recommendation/input",
+    "batch_endpoint": "POST /internal/symbolic-recommendation/score",
+    "batch_auth": "admin bearer JWT",
+    "input_auth": "admin bearer JWT or dedicated hydration token",
+    "environment": ["KNOWLEDGE_DATABASE_URL", "RECOMMENDATION_HYDRATION_TOKEN", "RECOMMENDATION_SCORER_URL", "RECOMMENDATION_SCORER_TOKEN"],
+    "persistence": "symbolic_recommendation_runs, one ordered slate per successful user; not read by the public feed"
+  },
+  "scorer": {
+    "entrypoint": "python -m recommendation.cli.mindplex_worker --model MODEL --backend-url URL",
+    "endpoint": "POST /v1/batch",
+    "authentication": "Bearer SYMBOLIC_SCORER_TOKEN, at least 32 UTF-8 bytes",
+    "environment": ["MINDPLEX_API_TOKEN", "SYMBOLIC_SCORER_TOKEN", "PETTA_PATH", "PYTHONPATH"],
+    "token_mapping": "MINDPLEX_API_TOKEN equals backend RECOMMENDATION_HYDRATION_TOKEN; SYMBOLIC_SCORER_TOKEN equals backend RECOMMENDATION_SCORER_TOKEN",
+    "limits": {"users_per_batch": 20, "candidates_per_user": 40, "history_views": 50},
+    "transport": "loopback HTTP for development; HTTPS required for non-loopback backend and scorer URLs"
+  },
+  "data_limits": [
+    "Only retained timestamped viewed-post facts are converted to history.",
+    "Summary STVs, inferred skips, other interactions, entities and embeddings are not used by this adapter.",
+    "Multiple topic and category labels are reduced to one deterministic label each.",
+    "Hydration uses separate cross-database queries, not an atomic historical snapshot.",
+    "MIND-trained model results are not validated Mindplex recommendation quality."
+  ],
+  "remaining": [
+    "Merge and deploy backend work and apply its generated migration through the normal pipeline.",
+    "Validate a Mindplex-trained model and additional fact mapping on held-out Mindplex data.",
+    "Add durable scheduled jobs, retry idempotency, freshness checks and atomic model publication.",
+    "Validate feature coverage, operational load and expose an approved shadow result to the public feed."
+  ]
+}
