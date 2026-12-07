@@ -32,6 +32,19 @@ bounded and preventing a corpus-sized request from entering the reasoner.
 Requirements: Python 3.10 environment from `PeTTaChainer/.venv`, SWI-Prolog,
 the compatible PeTTa runtime below, and any dataset files used by the run.
 
+The Mindplex scoring integration primitives additionally require
+`pip install -r recommendation/requirements-integration.txt`. The rule-source
+hash implements `mindplex-rule-source-hash.v1`. Scoring receipts require shared
+PostgreSQL; `ScoringReceipts.initialize()` creates the receipt table and
+`run_scoring()` reserves an admitted operation, validates its response and
+commits it before returning. HTTP authentication, admission and timeout/worker
+cleanup, artifact publication, and account deletion remain service concerns;
+these primitives do not by themselves implement the Mindplex HTTP contract.
+
+To run the receipt integration tests, set `RECOMMENDATION_RECEIPT_TEST_DSN` to
+an isolated PostgreSQL test database; the tests create and remove a separate
+schema. Never point them at a production database.
+
 From the workspace containing `recommendation/`, `PeTTa/`, and
 `PeTTaChainer/`:
 
