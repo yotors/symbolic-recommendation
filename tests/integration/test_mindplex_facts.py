@@ -215,19 +215,29 @@ def test_grounded_history_pair_proofs_feed_the_champion_tournament():
         from recommendation.integrations.rule_hash import scoring_input_hash
         request, descriptor = _request()
         descriptor["rule_count"] = 2
+        request["scoring_policy_version"] = descriptor["scoring_policy_version"] = "grounded-balanced-rank.v2"
+        request["input_policy_version"] = "history-by-recency.v1"
         request["candidate_post_ids"] = data["candidate_ids"]
         request["candidate_content_facts"] = data["candidate_facts"]
         request["user_facts"] = data["user_facts"]
         request["history_content_facts"] = data["history_facts"]
         request["hydration"]["candidate_content"]["fact_count"] = 2
         request["hydration"]["history_content"].update(
-            fact_count=1, selected_fact_count=1, selected_post_ids=["9"])
+            fact_count=1, selected_fact_count=1, selected_post_ids=["9"],
+            post_interactions=[{"post_id": "9", "last_interaction_at": "2026-12-06T00:00:00Z"}])
         request["hydration"]["rules"]["fact_count"] = 2
         request["limits"] = {"execution_timeout_ms": 15000, "max_derivations": 20000}
         request["input_hash"] = scoring_input_hash(request)
         scored = score_grounded(engine, request=request, descriptor=descriptor, model=model, max_steps=1000)
         assert [row["article"]["id"] for row in scored["rows"]] == ["1", "2"]
         assert scored["rows"][0]["grounded_pair_proofs"]
+        reordered = copy.deepcopy(request)
+        reordered["candidate_post_ids"].reverse()
+        reordered["candidate_content_facts"].reverse()
+        assert scoring_input_hash(reordered) == request["input_hash"]
+        rescored = score_grounded(engine, request=reordered, descriptor=descriptor, model=model, max_steps=1000)
+        assert [(row["article"]["id"], row["ranking_score"]) for row in rescored["rows"]] == [
+            (row["article"]["id"], row["ranking_score"]) for row in scored["rows"]]
         with pytest.raises(ProofBudgetExceeded):
             slate_proofs(engine, statements=statements, candidate_ids=data["candidate_ids"],
                          input_fact_ids={"2", "3", "10", "11"}, model=model,

@@ -1,5 +1,7 @@
 """Apply the champion's balanced-family tournament to grounded proof results."""
 
+from copy import deepcopy
+
 
 def validate_grounded_model(model):
     """Reject features or overlapping premises this policy cannot prove."""
@@ -34,8 +36,22 @@ def score_grounded(engine, *, request, descriptor, model, max_steps=20000):
     validate_grounded_model(model)
     needed = {predicate for name in ("point_rules", "pair_rules")
               for rule in model[name] for predicate, _ in rule["premises"]}
-    statements, features = validate_slate(request, descriptor, needed_features=needed)
-    candidates = request["candidate_post_ids"]
+    validate_slate(request, descriptor)
+    working = request
+    if request["scoring_policy_version"] == "grounded-balanced-rank.v2":
+        # The input digest treats these arrays as sets. Execute the same
+        # canonical order so equivalent requests cannot reorder the tournament.
+        working = deepcopy(request)
+        working["candidate_post_ids"] = sorted(working["candidate_post_ids"], key=int)
+        # Recency history has a contract-defined selected-post order. Legacy
+        # history has no such constraint, so normalize it for replay too.
+        fact_arrays = ["user_facts", "candidate_content_facts"]
+        if request["input_policy_version"] == "history-by-post-id.v1":
+            fact_arrays.append("history_content_facts")
+        for key in fact_arrays:
+            working[key] = sorted(working[key], key=lambda fact: int(fact["id"]))
+    statements, features = validate_slate(working, descriptor, needed_features=needed)
+    candidates = working["candidate_post_ids"]
     statements = pair_workspace(candidates, statements, features, needed_features=needed)
     fact_ids = {fact["id"] for group in (request["user_facts"], request["candidate_content_facts"],
                                          request["history_content_facts"]) for fact in group}
