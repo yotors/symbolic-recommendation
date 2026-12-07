@@ -31,6 +31,9 @@ def test_recency_history_validates_timestamps_and_preserves_hash():
         {"post_id": "10", "last_interaction_at": "2026-12-06T09:00:00Z"},
         {"post_id": "11", "last_interaction_at": None},
     ]
+    request["user_facts"].extend(_fact(str(100 + i), "user:7", "Evaluation", "user:7", "viewed", "post:" + post, 1, 1)
+                                 for i, post in enumerate(("9", "10", "11")))
+    request["hydration"]["user"]["fact_count"] = len(request["user_facts"])
     request["input_hash"] = scoring_input_hash(request)
     validate_slate(request, descriptor)
     changed = copy.deepcopy(request)
@@ -48,6 +51,9 @@ def test_recency_history_validates_timestamps_and_preserves_hash():
     lambda h: h["post_interactions"][0].update(last_interaction_at="bad"),
     lambda h: h["selected_post_ids"].reverse(),
     lambda h: h["post_interactions"][0].update(post_id="1"),
+    lambda h: h.update(selected_post_ids=["9", "12"], post_interactions=[
+        {"post_id": "9", "last_interaction_at": "2026-12-06T09:00:00Z"},
+        {"post_id": "12", "last_interaction_at": None}]),
 ])
 def test_bad_recency_selection_is_rejected(mutation):
     request, descriptor = _request()
@@ -56,6 +62,9 @@ def test_bad_recency_selection_is_rejected(mutation):
     history["selected_post_ids"] = ["9", "10"]
     history["post_interactions"] = [{"post_id": "9", "last_interaction_at": "2026-12-06T09:00:00Z"},
                                     {"post_id": "10", "last_interaction_at": None}]
+    request["user_facts"].extend(_fact(str(100 + i), "user:7", "Evaluation", "user:7", "viewed", "post:" + post, 1, 1)
+                                 for i, post in enumerate(("9", "10")))
+    request["hydration"]["user"]["fact_count"] = len(request["user_facts"])
     mutation(history)
     request["input_hash"] = scoring_input_hash(request)
     with pytest.raises(ValueError):
@@ -72,6 +81,9 @@ def test_recency_selection_cap_and_legacy_replay():
     posts = [str(post) for post in range(100, 151)]
     history.update(selected_post_ids=posts[:50], omitted_post_ids=posts[50:], selection_limited=True,
                    post_interactions=[{"post_id": post, "last_interaction_at": None} for post in posts])
+    request["user_facts"] = [_fact(str(1000 + i), "user:7", "Evaluation", "user:7", "viewed", "post:" + post, 1, 1)
+                             for i, post in enumerate(posts)]
+    request["hydration"]["user"]["fact_count"] = len(request["user_facts"])
     request["input_hash"] = scoring_input_hash(request)
     validate_slate(request, descriptor)
     history["omitted_post_ids"] = []
@@ -95,6 +107,43 @@ def test_v2_does_not_treat_legacy_numeric_order_as_recency():
     request["input_hash"] = scoring_input_hash(request)
     old_statements, _ = validate_slate(request, descriptor, needed_features={"recent_affinity"})
     assert any("Recent_Affinity" in statement for statement in old_statements)
+
+
+def _history_request():
+    request, descriptor = _request()
+    request["input_policy_version"] = "history-by-recency.v1"
+    request["scoring_policy_version"] = descriptor["scoring_policy_version"] = "grounded-balanced-rank.v2"
+    request["user_facts"] = [_fact("11", "user:7", "Evaluation", "user:7", "viewed", "post:9", 1, 1)]
+    request["history_content_facts"] = [_fact("12", "content", "Inheritance", "post:9", None, "topic:3", 1, 1)]
+    request["hydration"]["history_content"].update(
+        selected_post_ids=["9"], fact_count=2, selected_fact_count=1, selection_limited=True,
+        post_interactions=[{"post_id": "9", "last_interaction_at": "2026-12-06T00:00:00Z"}])
+    request["input_hash"] = scoring_input_hash(request)
+    return request, descriptor
+
+
+def test_limited_history_keeps_source_count_and_does_not_invent_affinity():
+    request, descriptor = _history_request()
+    statements, _ = validate_slate(request, descriptor, needed_features={"recent_affinity", "long_affinity"})
+    assert not any("Recent_Affinity" in statement or "Long_Affinity" in statement for statement in statements)
+    assert request["hydration"]["history_content"]["fact_count"] == 2
+    assert request["hydration"]["history_content"]["selected_fact_count"] == 1
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda history: history.update(fact_count=0),
+    lambda history: history.update(selected_fact_count=2),
+    lambda history: history.update(selection_limited=False),
+    lambda history: history.update(fact_count=-1),
+    lambda history: history.update(fact_count=2**53),
+    lambda history: history.update(fact_count=1, truncated=True, selection_limited=False),
+])
+def test_inconsistent_history_counts_are_rejected(mutation):
+    request, descriptor = _history_request()
+    mutation(request["hydration"]["history_content"])
+    with pytest.raises(ValueError):
+        request["input_hash"] = scoring_input_hash(request)
+        validate_slate(request, descriptor)
 
 
 def test_undated_views_do_not_enter_recent_affinity():

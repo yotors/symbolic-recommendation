@@ -26,12 +26,14 @@ def _timestamp(value):
         return False
 
 
-def _read(value, *, expected, complete, extra=frozenset()):
+def _read(value, *, expected, complete, extra=frozenset(), allow_selection=False):
     if not isinstance(value, dict) or value.keys() != _READ | extra:
         raise ValueError("invalid hydration metadata")
     if (not isinstance(value["query_version"], str) or not value["query_version"]
             or not _timestamp(value["watermark"]) or type(value["fact_count"]) is not int
-            or value["fact_count"] != expected or type(value["truncated"]) is not bool
+            or not 0 <= value["fact_count"] <= 2**53 - 1
+            or (value["fact_count"] < expected if allow_selection else value["fact_count"] != expected)
+            or type(value["truncated"]) is not bool
             or (complete and value["truncated"])):
         raise ValueError("invalid or truncated hydration")
     watermark = value["data_watermark"]
@@ -90,8 +92,9 @@ def validate_slate(request, descriptor, *, needed_features=frozenset()):
     recency = request["input_policy_version"] == "history-by-recency.v1"
     extra = {"selected_fact_count", "selected_post_ids", "omitted_post_ids", "selection_limited"}
     _read(history, expected=len(request["history_content_facts"]), complete=False,
-          extra=extra | ({"post_interactions"} if recency else set()))
-    if (type(history["selected_fact_count"]) is not int or history["selected_fact_count"] < 0
+          extra=extra | ({"post_interactions"} if recency else set()), allow_selection=True)
+    if (type(history["selected_fact_count"]) is not int
+            or history["selected_fact_count"] != len(request["history_content_facts"])
             or not isinstance(history["selected_post_ids"], list) or not isinstance(history["omitted_post_ids"], list)
             or type(history["selection_limited"]) is not bool):
         raise ValueError("invalid history selection")
@@ -99,8 +102,15 @@ def validate_slate(request, descriptor, *, needed_features=frozenset()):
     selected_ids = history["selected_post_ids"]
     if (any(not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", value)
             or int(value) > 9223372036854775807 for value in omitted + selected_ids)
-            or len(omitted) != len(set(omitted))):
+            or len(omitted) != len(set(omitted)) or set(omitted) & set(selected_ids)
+            or (not history["selection_limited"] and
+                (history["truncated"] or omitted or history["fact_count"] != history["selected_fact_count"]))):
         raise ValueError("invalid omitted history IDs")
+    candidates = set(request["candidate_post_ids"])
+    eligible = sorted({fact["object"][5:] for fact in request["user_facts"]
+                       if isinstance(fact, dict) and isinstance(fact.get("object"), str)
+                       and re.fullmatch(r"post:[1-9][0-9]{0,18}", fact["object"])
+                       and fact["object"][5:] not in candidates}, key=int) if descriptor["requires_history_content"] else []
     # Preserve the v1 scorer for exact replay. The corrected v2 policy must
     # not infer recency from a legacy numeric-ID ordering.
     recent_ids = ([] if not recency and request["scoring_policy_version"] == "grounded-balanced-rank.v2"
@@ -128,11 +138,22 @@ def validate_slate(request, descriptor, *, needed_features=frozenset()):
             ids.append(post)
             if instant is not None:
                 dated.append(post)
-        if (len(ids) != len(set(ids)) or set(ids) & set(request["candidate_post_ids"])
+        if (len(ids) != len(set(ids)) or set(ids) != set(eligible) or set(ids) & candidates
                 or selected_ids != ids[:50] or omitted != ids[50:]):
             raise ValueError("history selection differs from post interactions")
+        order = {"post:" + post: index for index, post in enumerate(selected_ids)}
+        previous_row = None
+        for fact in request["history_content_facts"]:
+            if not isinstance(fact, dict) or fact.get("subject") not in order or not isinstance(fact.get("id"), str):
+                raise ValueError("history facts outside selected posts")
+            row = (order[fact["subject"]], int(fact["id"]))
+            if previous_row is not None and previous_row >= row:
+                raise ValueError("history facts are not in selected-post order")
+            previous_row = row
         selected_set = set(selected_ids)
         recent_ids = [post for post in dated if post in selected_set][:5]
+    elif selected_ids != eligible[:50] or omitted != eligible[50:]:
+        raise ValueError("legacy history selection differs from reader facts")
     if not descriptor.get("requires_history_content") and (
             history["selected_post_ids"] or history["omitted_post_ids"] or request["history_content_facts"]):
         raise ValueError("artifact does not accept history content")
@@ -141,6 +162,10 @@ def validate_slate(request, descriptor, *, needed_features=frozenset()):
               "candidate_facts": request["candidate_content_facts"],
               "history_facts": request["history_content_facts"]}
     statements, features = candidate_workspace(**inputs)
-    return history_workspace(statements=statements, features=features, needed_features=needed_features, **{
+    # Partial source hydration may omit competing topic observations. Do not
+    # assert aggregate history features from an incomplete set of facts.
+    history_features = (frozenset() if history["truncated"] or history["fact_count"] != history["selected_fact_count"]
+                        else needed_features)
+    return history_workspace(statements=statements, features=features, needed_features=history_features, **{
         key: inputs[key] for key in ("user_id", "candidate_ids", "history_ids", "user_facts", "history_facts")
     }, recent_history_ids=recent_ids), features
