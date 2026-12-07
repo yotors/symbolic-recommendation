@@ -3,6 +3,10 @@
 import hashlib
 import http.client
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 import threading
 from http.server import ThreadingHTTPServer
 
@@ -14,7 +18,7 @@ from recommendation.tests.integration.test_scoring_contract import _request
 from recommendation.tests.integration.test_scoring_receipts import store
 
 
-def test_real_http_scoring_and_exact_retry(store):
+def test_real_http_scoring_and_exact_retry(store, tmp_path):
     from recommendation.app.server import Lab, fixture
 
     data = fixture()
@@ -48,8 +52,15 @@ def test_real_http_scoring_and_exact_retry(store):
            "stvStrength": rule["strength"], "stvConfidence": rule["confidence"], "source": "test-miner@v1"}
     catalog = RuleArtifacts(store.dsn)
     catalog.initialize()
-    descriptor = catalog.publish(owner="owner", rows=[row], version=version, model=model,
-                                 serializer_version=SERIALIZER, scoring_policy_version=POLICY)
+    model_file, rows_file = tmp_path / "model.json", tmp_path / "rows.json"
+    model_file.write_text(json.dumps(model), encoding="utf-8")
+    rows_file.write_text(json.dumps([row]), encoding="utf-8")
+    published = subprocess.run([sys.executable, "-m", "recommendation.cli.publish_rule_artifact",
+                                "--model", str(model_file), "--source-rows", str(rows_file), "--version", str(version)],
+                               cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=60,
+                               env={**os.environ, "SCORER_DATABASE_URL": store.dsn, "SCORER_SERVICE_OWNER": "owner"})
+    assert published.returncode == 0, published.stderr
+    descriptor = json.loads(published.stdout)
     token = "control-service-test-token-32-bytes-long"
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(
         artifacts=catalog, receipts=store, owner="owner", token=token))

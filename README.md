@@ -44,9 +44,7 @@ keeps a keyed tombstone to reject later retries. Every replica must use the same
 secret deletion key (at least 32 random bytes); losing or rotating it without
 migrating tombstones prevents the store from accepting requests. Tombstones are
 still sensitive, require controlled access and do not remove data from backups.
-HTTP scoring, admission, backend-triggered deletion, and rule promotion remain
-integration work; these primitives do not by themselves implement the Mindplex
-HTTP contract.
+Cross-service deployment, rule promotion and integration testing remain.
 
 The optional `python -m recommendation.cli.scoring_control` service exposes
 authenticated rule-library reads and reader deletion, using
@@ -61,8 +59,18 @@ their live attempts. Run behind
 TLS outside loopback. Its scoring POST implements the experimental
 `grounded-balanced-rank.v2` policy and `mindplex-serializer.v1` for compatible
 published artifacts. A service process admits one scoring operation at a time
-and rejects additional work with HTTP 429. Artifact publication remains a
-separate internal operation.
+and rejects additional work with HTTP 429. Publish a compatible model and its
+matching active source rows to the scorer's database with:
+
+```bash
+python -m recommendation.cli.publish_rule_artifact --model model.json \
+  --source-rows active-rules.json --version 1
+```
+
+The publisher uses `SCORER_DATABASE_URL` and `SCORER_SERVICE_OWNER`, verifies
+the source rows and model with PeTTa, and prints the immutable descriptor.
+Use actual active source rows: the publisher does not create them or activate a
+library in Mindplex.
 The legacy v1 scoring policy remains available for exact replay. The v2 policy
 uses `history-by-recency.v1` timestamps and does not infer recent affinity from
 legacy numeric-ID order or undated interactions.
