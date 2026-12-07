@@ -11,6 +11,8 @@ from recommendation.app.server import IsolatedPeTTaChainer
 
 def _deadline_probe_worker(connection, statements, mutations=()):
     """Small spawned protocol peer; no PeTTa dependency is exercised here."""
+    if "hang_on_boot" in statements:
+        time.sleep(60)
     state=list(statements)
     for command,payload in mutations:
         if command=="add":
@@ -37,6 +39,19 @@ def _deadline_probe_worker(connection, statements, mutations=()):
                 connection.send(("ok",[[str(len(state))] for _ in queries]))
     except (EOFError,BrokenPipeError):
         return
+
+
+def test_replacement_startup_deadline_preserves_previous_worker():
+    engine = IsolatedPeTTaChainer(worker_target=_deadline_probe_worker, startup_timeout_seconds=5.0)
+    try:
+        engine.replace(["rule_snapshot"])
+        old_pid = engine.pid
+        with pytest.raises(TimeoutError, match="startup"):
+            engine.replace(["hang_on_boot"], timeout_sec=0.1)
+        assert engine.pid == old_pid
+        assert engine.query_many(["count"], steps=1, timeout_sec=1.0) == [["1"]]
+    finally:
+        engine.close()
 
 
 def test_expired_rpc_retires_worker_and_recovers_committed_snapshot():

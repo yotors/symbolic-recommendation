@@ -207,7 +207,7 @@ class IsolatedPeTTaChainer:
         if status!="ok": raise RuntimeError(f"PeTTaChainer worker failure: {payload}")
         return payload
 
-    def _launch_locked(self,statements,mutations):
+    def _launch_locked(self,statements,mutations,timeout_sec=None):
         parent,child=self._context.Pipe()
         process=self._context.Process(
             target=self._worker_target,
@@ -217,7 +217,8 @@ class IsolatedPeTTaChainer:
         try:
             process.start(); child.close()
             self._receive(
-                parent,process,timeout=self._startup_timeout_seconds,
+                parent,process,timeout=(self._startup_timeout_seconds if timeout_sec is None
+                                        else min(self._startup_timeout_seconds, timeout_sec)),
                 operation="startup",
             )
         except BaseException:
@@ -236,11 +237,12 @@ class IsolatedPeTTaChainer:
         self._connection,self._process=connection,process
         self._recovery_count+=1
 
-    def replace(self,statements):
+    def replace(self,statements,timeout_sec=None):
         """Atomically replace the scorer with a clean compiled snapshot."""
         with self._lock:
             statements=tuple(statements)
-            parent,process=self._launch_locked(statements,())
+            timeout=(None if timeout_sec is None else self._finite_timeout(timeout_sec,"startup timeout"))
+            parent,process=self._launch_locked(statements,(),timeout_sec=timeout)
             old_connection,old_process=self._connection,self._process
             self._connection,self._process=parent,process
             self._bootstrap_statements=statements
