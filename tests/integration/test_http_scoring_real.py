@@ -1,0 +1,99 @@
+"""A real mined rule, published artifact, isolated scorer and SQL receipt."""
+
+import hashlib
+import http.client
+import json
+import threading
+from http.server import ThreadingHTTPServer
+
+from recommendation.cli.scoring_control import handler_for
+from recommendation.integrations.rule_artifacts import RuleArtifacts
+from recommendation.integrations.rule_hash import scoring_input_hash
+from recommendation.integrations.scoring_response import POLICY, SERIALIZER
+from recommendation.tests.integration.test_scoring_contract import _request
+from recommendation.tests.integration.test_scoring_receipts import store
+
+
+def test_real_http_scoring_and_exact_retry(store):
+    from recommendation.app.server import Lab, fixture
+
+    data = fixture()
+    labels = {"ai": "topic:3", "science": "topic:4", "climate": "topic:5", "history": "topic:6"}
+    for article in data["articles"]:
+        article["topic"] = labels[article["topic"]]
+    data["users"] = {user: [labels[value] for value in values] for user, values in data["users"].items()}
+    lab = Lab(data=data)
+    try:
+        model = json.loads(json.dumps(lab.serving_model()))
+    finally:
+        lab.close()
+    index = next(i for i, rule in enumerate(model["point_rules"])
+                 if rule["premises"] == [["topic", "topic:3"]])
+    rule, source = model["point_rules"][index], model["compiled_point_rules"][index]
+    names = {rule["point_variant_id"], rule["point_decision_id"]}
+    model["point_rules"] = [rule]
+    model["compiled_point_rules"] = [source]
+    model["compiled_point_channels"] = [item for item in model["compiled_point_channels"]
+                                        if any(item.startswith(f"(: {name} ") for name in names)]
+    model["active_point_rule_ids"] = [rule["id"]]
+    model["pair_rules"] = []
+    model["compiled_pair_rules"] = []
+    model["active_pair_rule_ids"] = []
+    payload = {key: value for key, value in model.items() if key != "model_sha256"}
+    model["model_sha256"] = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                                       ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    version = model["source_rule_version"]
+    row = {"id": "1", "namespace": "rules:global", "linkType": "Implication", "subject": rule["id"],
+           "predicate": None, "object": source, "ruleStatus": "active", "ruleVersion": version,
+           "stvStrength": rule["strength"], "stvConfidence": rule["confidence"], "source": "test-miner@v1"}
+    catalog = RuleArtifacts(store.dsn)
+    catalog.initialize()
+    descriptor = catalog.publish(owner="owner", rows=[row], version=version, model=model,
+                                 serializer_version=SERIALIZER, scoring_policy_version=POLICY)
+    token = "control-service-test-token-32-bytes-long"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(
+        artifacts=catalog, receipts=store, owner="owner", token=token))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request, _ = _request()
+    request["scoring_policy_version"] = POLICY
+    request["serializer_version"] = SERIALIZER
+    request["rule_library"] = {key: descriptor[key] for key in ("namespace", "version", "artifact_id", "sha256")}
+    request["limits"] = {"execution_timeout_ms": 15000, "max_derivations": 20000}
+    request["input_hash"] = scoring_input_hash(request)
+
+    def send(body):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=20)
+        try:
+            connection.request("POST", "/v1/recommendation/score-slates", body=json.dumps(body), headers={
+                "Authorization": "Bearer " + token, "Content-Type": "application/json",
+                "Idempotency-Key": body["score_run_id"]})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        connection.request("GET", "/v1/recommendation/rule-libraries/" + descriptor["artifact_id"],
+                           headers={"Authorization": "Bearer " + token})
+        library = connection.getresponse()
+        assert library.status == 200 and json.loads(library.read()) == descriptor
+        connection.close()
+        status, response = send(request)
+        assert status == 200, response
+        assert response["results"][0]["status"] == "proved"
+        assert response["results"][0]["fired_rule_ids"] == [rule["id"]]
+        assert response["results"][0]["proofs"][0]["fact_ids"] == ["2"]
+        assert send(request) == (200, response)
+        changed = json.loads(json.dumps(request))
+        changed["limits"]["execution_timeout_ms"] = 14000
+        assert send(changed)[0] == 409
+        limited = json.loads(json.dumps(request))
+        limited["score_run_id"] = "budget-run"
+        limited["limits"]["max_derivations"] = 0
+        assert send(limited)[0] == 413
+        assert send(limited)[0] == 413
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

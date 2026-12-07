@@ -64,7 +64,7 @@ def test_publish_verified_native_model_is_immutable_and_owner_scoped(store):
 
         library_path = "/v1/recommendation/rule-libraries/" + descriptor["artifact_id"]
         assert request("GET", library_path, authorized=False)[0] == 401
-        assert request("GET", library_path) == (200, descriptor)
+        assert request("GET", library_path)[0] == 503  # policy.v1 is not supported by this service
         store.reserve(owner="owner", run_id="delete-me", user_id="7", request_hash="h",
                       lease_ms=5000, timeout_ms=10000)
         assert request("DELETE", "/v1/recommendation/users/7") == (200, {"status": "deleted", "user_id": "7"})
@@ -75,7 +75,7 @@ def test_publish_verified_native_model_is_immutable_and_owner_scoped(store):
         scoring["rule_library"] = {key: descriptor[key] for key in ("namespace", "version", "artifact_id", "sha256")}
         scoring["hydration"]["rules"]["fact_count"] = descriptor["rule_count"]
         scoring["input_hash"] = scoring_input_hash(scoring)
-        assert request("POST", "/v1/recommendation/score-slates", body=scoring)[0] == 501
+        assert request("POST", "/v1/recommendation/score-slates", body=scoring)[0] == 422
         scoring["input_hash"] = "sha256:" + "0" * 64
         assert request("POST", "/v1/recommendation/score-slates", body=scoring)[0] == 400
     finally:

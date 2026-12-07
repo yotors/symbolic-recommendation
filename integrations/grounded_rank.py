@@ -1,18 +1,8 @@
 """Apply the champion's balanced-family tournament to grounded proof results."""
 
 
-def score_grounded(engine, *, request, descriptor, model, max_steps=20000):
-    """Score a supported v1 slate; unsupported rule features fail closed.
-
-    This experimental API interprets max_derivations as native proof nodes,
-    including input and merged nodes; Mindplex has not agreed that definition.
-    """
-    from .grounded_proofs import slate_proofs
-    from .mindplex_facts import pair_workspace
-    from .scoring_contract import validate_slate
-    from time import monotonic
-
-    started = monotonic()
+def validate_grounded_model(model):
+    """Reject features or overlapping premises this policy cannot prove."""
     point_supported = {"topic", "subcategory", "format", "recent_affinity", "long_affinity"}
     pair_supported = {"pair_same_topic", "pair_same_subcategory", "pair_recent_affinity", "pair_long_affinity"}
     for name, allowed, overlapping in (
@@ -27,6 +17,21 @@ def score_grounded(engine, *, request, descriptor, model, max_steps=20000):
                 or sum(premise[0] in overlapping for premise in rule["premises"]) > 1
                 for rule in rules):
             raise ValueError("artifact contains unsupported grounded features")
+
+
+def score_grounded(engine, *, request, descriptor, model, max_steps=20000):
+    """Score a supported v1 slate; unsupported rule features fail closed.
+
+    This experimental API interprets max_derivations as native proof nodes,
+    including input and merged nodes; Mindplex has not agreed that definition.
+    """
+    from .grounded_proofs import slate_proofs
+    from .mindplex_facts import pair_workspace
+    from .scoring_contract import validate_slate
+    from time import monotonic
+
+    started = monotonic()
+    validate_grounded_model(model)
     needed = {predicate for name in ("point_rules", "pair_rules")
               for rule in model[name] for predicate, _ in rule["premises"]}
     statements, features = validate_slate(request, descriptor, needed_features=needed)

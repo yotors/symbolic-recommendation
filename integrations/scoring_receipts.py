@@ -267,10 +267,14 @@ def run_scoring(receipts, *, owner, request, score, validate, lease_ms, remainin
         if time.monotonic() >= deadline:
             raise TimeoutError("scoring deadline expired before publication")
     except Exception as error:
+        from .checked_query import ProofBudgetExceeded
+        from .grounded_proofs import ProofSearchExhausted
         retryable = isinstance(error, TimeoutError)
+        failure_code = ("reasoning_timeout" if retryable else
+                        "limit_exceeded" if isinstance(error, (ProofBudgetExceeded, ProofSearchExhausted)) else "reasoning_failed")
         try:
             receipts.finish(owner=owner, run_id=run_id, attempt=claim.attempt,
-                            failure={"code": "reasoning_timeout" if retryable else "reasoning_failed"},
+                            failure={"code": failure_code},
                             retryable=retryable)
         except LostLease:
             # Expired or reclaimed attempts cannot record even their failure.
@@ -280,7 +284,8 @@ def run_scoring(receipts, *, owner, request, score, validate, lease_ms, remainin
     return response
 
 
-def run_isolated_scoring(receipts, *, owner, request, score, validate, lease_ms, remaining_ms):
+def run_isolated_scoring(receipts, *, owner, request, score, validate, lease_ms, remaining_ms,
+                         operation_started=None):
     """Score in a disposable process; never publish a timed-out worker result."""
     from .scoring_worker import run_isolated
 
@@ -298,8 +303,11 @@ def run_isolated_scoring(receipts, *, owner, request, score, validate, lease_ms,
         remaining = int((deadline - time.monotonic()) * 1000)
         if remaining <= 0:
             raise TimeoutError("scoring deadline expired before worker start")
-        return run_isolated(score, data, timeout_ms=remaining,
-                            ensure_active=lambda: ensure_active(data, attempt))
+        response = run_isolated(score, data, timeout_ms=remaining,
+                                ensure_active=lambda: ensure_active(data, attempt))
+        if operation_started is not None:
+            response["diagnostics"]["total_ms"] = int((time.monotonic() - operation_started) * 1000)
+        return response
 
     try:
         return run_scoring(receipts, owner=owner, request=request, score=isolated,

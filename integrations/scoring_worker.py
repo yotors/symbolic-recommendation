@@ -24,9 +24,18 @@ def _worker(pipe, function, request):
         if len(result) > MAX_RESPONSE_BYTES:
             raise ValueError("scoring response exceeds limit")
         pipe.send_bytes(b"ok" + result)
-    except BaseException:
+    except BaseException as error:
         try:
-            pipe.send_bytes(b"error")
+            from .checked_query import ProofBudgetExceeded
+            from .grounded_proofs import ProofSearchExhausted
+            if isinstance(error, ProofBudgetExceeded):
+                pipe.send_bytes(b"proof_budget:" + str(error.allocated).encode())
+            elif isinstance(error, ProofSearchExhausted):
+                pipe.send_bytes(b"search_budget")
+            elif isinstance(error, TimeoutError):
+                pipe.send_bytes(b"timeout")
+            else:
+                pipe.send_bytes(b"error")
         except (BrokenPipeError, OSError):
             pass
     finally:
@@ -74,6 +83,14 @@ def run_isolated(function, request, *, timeout_ms, ensure_active=None):
             response = receiver.recv_bytes(MAX_RESPONSE_BYTES + 2)
         except (EOFError, OSError) as error:
             raise WorkerFailure("scoring worker failed or returned an oversized response") from error
+        if response.startswith(b"proof_budget:"):
+            from .checked_query import ProofBudgetExceeded
+            raise ProofBudgetExceeded(int(response.split(b":", 1)[1]))
+        if response == b"search_budget":
+            from .grounded_proofs import ProofSearchExhausted
+            raise ProofSearchExhausted({})
+        if response == b"timeout":
+            raise TimeoutError("scoring worker timed out")
         if not response.startswith(b"ok"):
             raise WorkerFailure("scoring worker failed")
         return json.loads(response[2:])

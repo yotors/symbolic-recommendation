@@ -1,10 +1,13 @@
 """Authenticated rule-library reads and reader deletion for the scorer."""
 
 import argparse
+from functools import partial
 import hmac
 import json
 import os
 import re
+import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -12,8 +15,14 @@ from urllib.parse import urlsplit
 import psycopg
 
 from ..integrations.rule_artifacts import RuleArtifacts
-from ..integrations.scoring_receipts import ScoringReceipts
+from ..integrations.scoring_receipts import (ScoringReceipts, run_isolated_scoring, ReceiptConflict,
+                                             ReceiptBusy, ReaderDeleted, LostLease, StoredFailure)
 from ..integrations.scoring_contract import validate_slate
+from ..integrations.grounded_rank import validate_grounded_model
+from ..integrations.scoring_response import POLICY, SERIALIZER, score_response, validate_response
+from ..integrations.checked_query import ProofBudgetExceeded
+from ..integrations.grounded_proofs import ProofSearchExhausted
+from ..integrations.scoring_worker import WorkerFailure
 
 _USER = re.compile(r"[1-9][0-9]*\Z")
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
@@ -36,6 +45,8 @@ def handler_for(*, artifacts, receipts, owner, token):
     if (not isinstance(token, str) or len(token.encode()) < 32 or not owner
             or any(character in token for character in "\r\n")):
         raise ValueError("stable owner and bearer token of at least 32 bytes are required")
+
+    capacity = threading.BoundedSemaphore(1)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -81,6 +92,13 @@ def handler_for(*, artifacts, receipts, owner, token):
                 return self.send_error_json(503, "rule_library_unavailable", "Rule library unavailable")
             if result is None:
                 return self.send_error_json(404, "not_found", "Rule library not found")
+            if (result[0].get("scoring_policy_version") != POLICY
+                    or result[0].get("serializer_version") != SERIALIZER):
+                return self.send_error_json(503, "rule_library_unavailable", "Rule library is not supported by this service")
+            try:
+                validate_grounded_model(result[1])
+            except ValueError:
+                return self.send_error_json(503, "rule_library_unavailable", "Rule library features are not supported by this service")
             self.send_json(200, result[0])
 
         def do_DELETE(self):
@@ -99,6 +117,7 @@ def handler_for(*, artifacts, receipts, owner, token):
             self.send_json(200, {"status": "deleted", "user_id": user})
 
         def do_POST(self):
+            started = time.monotonic()
             if not self.authorized():
                 return
             if self.path != "/v1/recommendation/score-slates":
@@ -123,7 +142,44 @@ def handler_for(*, artifacts, receipts, owner, token):
                 return self.send_error_json(400, "request_validation_failed", "Invalid scoring request")
             except (psycopg.Error, RuntimeError):
                 return self.send_error_json(503, "rule_library_unavailable", "Rule library unavailable")
-            self.send_error_json(501, "not_implemented", "Scoring proof adapter is not yet available")
+            if request["scoring_policy_version"] != POLICY or request["serializer_version"] != SERIALIZER:
+                return self.send_error_json(422, "reasoning_failed", "Unsupported scoring policy or serializer")
+            try:
+                validate_grounded_model(artifact[1])
+            except ValueError:
+                return self.send_error_json(503, "rule_library_unavailable", "Rule library features are not supported by this service")
+            if not capacity.acquire(blocking=False):
+                return self.send_error_json(429, "capacity_exceeded", "Scoring capacity is occupied")
+            try:
+                remaining = int(request["limits"]["execution_timeout_ms"] - (time.monotonic() - started) * 1000)
+                if remaining < 1:
+                    raise TimeoutError("deadline expired before scoring")
+                descriptor, model = artifact
+                score = partial(score_response, descriptor=descriptor, model=model)
+                validate = partial(validate_response, descriptor=descriptor)
+                response = run_isolated_scoring(receipts, owner=owner, request=request, score=score,
+                                                validate=validate, lease_ms=remaining, remaining_ms=remaining,
+                                                operation_started=started)
+                self.send_json(200, response)
+            except ReceiptConflict:
+                self.send_error_json(409, "idempotency_conflict", "Run ID belongs to a different operation")
+            except ReceiptBusy:
+                self.send_error_json(429, "operation_in_progress", "Operation is already running")
+            except ReaderDeleted:
+                self.send_error_json(403, "reader_deleted", "Reader is not eligible for scoring")
+            except (ProofBudgetExceeded, ProofSearchExhausted):
+                self.send_error_json(413, "limit_exceeded", "Proof search budget exhausted")
+            except TimeoutError:
+                self.send_error_json(504, "reasoning_timeout", "Scoring deadline expired")
+            except StoredFailure as error:
+                code = error.failure.get("code", "reasoning_failed")
+                self.send_error_json(413 if code == "limit_exceeded" else 422, code, "Previous scoring attempt failed")
+            except (psycopg.Error, LostLease):
+                self.send_error_json(503, "database_unavailable", "Scoring storage is unavailable")
+            except (WorkerFailure, ValueError, RuntimeError):
+                self.send_error_json(422, "reasoning_failed", "Scoring could not complete")
+            finally:
+                capacity.release()
 
     return Handler
 

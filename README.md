@@ -53,18 +53,33 @@ authenticated rule-library reads and reader deletion, using
 `SCORER_DATABASE_URL`, `SCORER_SERVICE_OWNER`, `SCORER_SERVICE_TOKEN` (at least
 32 bytes), and a shared random 32-byte `SCORER_DELETION_KEY_HEX`. Its delete
 route is an integration proposal, not yet an agreed Mindplex API. Run behind
-TLS outside loopback. Its scoring POST validates v1 requests but returns 501:
-the complete ranking adapter is not implemented. Grounded proof helpers can
-derive candidate topic/category/format and same/different topic/subcategory pair evidence
-with source fact IDs and original STVs. They do not yet derive history affinity,
-other pair features, or the full champion tournament, and are not a
-production ranking endpoint. Published artifacts currently require each
+TLS outside loopback. Its scoring POST implements the experimental
+`grounded-balanced-rank.v1` policy and `mindplex-serializer.v1` for compatible
+published artifacts. A service process admits one scoring operation at a time
+and rejects additional work with HTTP 429. Artifact publication remains a
+separate internal operation.
+Grounded proof helpers can
+derive candidate topic/category/format, selected-view history affinity, and
+pair comparisons with source fact IDs and original STVs. History affinity is
+only asserted when every selected history post has one view and one topic fact;
+missing or ambiguous history remains unknown. Point and pair proof roots can
+share a single checked query and feed the champion's balanced-family tournament.
+The new point tie-break uses native proof STVs and is not yet benchmarked.
+The policy rejects unsupported feature families and conjunctions whose
+premises reuse history evidence. Reader summaries, skips and other actions are
+accepted input facts but are not used by this policy. It is not the full MIND
+champion and has not been validated for production or for Mindplex accuracy.
+Pairwise proofs include rule and fact references, but do not yet expose
+explicit compared-post and directional-margin records. Published artifacts require each
 active source row to contain the exact full named MeTTa rule statement and a
 matching truth value; backend compatibility must be confirmed before use.
 Checked PeTTa queries disable beam pruning, report expansion and pending-agenda
-counts, and fail closed when the search budget expires. These expansion counts
-and allocated proof IDs are not automatically equivalent to the API's
-`max_derivations`; that diagnostic still needs a defined shared meaning. The
+counts, and fail closed when the search budget expires. The experimental
+proof-node count is the number of native proof IDs allocated in the shared
+query, including input leaves, inferred nodes and merged proofs. A native guard
+stops allocation at the requested proof-node limit and retires the worker on
+exhaustion. This is the proposed meaning of the API's `max_derivations`; the
+definition still needs agreement with Mindplex. The
 checked-query integration rejects untested PeTTaChainer source versions.
 
 To run the receipt integration tests, set `RECOMMENDATION_RECEIPT_TEST_DSN` to
