@@ -7,6 +7,7 @@ account deletion, and HTTP error mapping remain the service's responsibility.
 from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import timezone
 import hashlib
 import hmac
 import json
@@ -107,6 +108,20 @@ class ScoringReceipts:
                     deleted_at timestamptz NOT NULL DEFAULT clock_timestamp()
                 )
             """)
+            db.execute("ALTER TABLE scoring_deleted_readers ADD COLUMN IF NOT EXISTS deletion_id uuid")
+            db.execute("ALTER TABLE scoring_deleted_readers ADD COLUMN IF NOT EXISTS completed_at timestamptz")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS scoring_live_attempts (
+                    attempt uuid PRIMARY KEY,
+                    reader_key text NOT NULL
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS scoring_live_attempts_reader_idx ON scoring_live_attempts (reader_key)")
+            # Preserve knowledge of work admitted before this schema upgrade.
+            for owner, user, attempt in db.execute(
+                    "SELECT owner_id, user_id, attempt FROM scoring_receipts WHERE state = 'running' FOR UPDATE"):
+                db.execute("INSERT INTO scoring_live_attempts (attempt, reader_key) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                           (attempt, self._reader_key(owner, user)))
 
     def reserve(self, *, owner, run_id, user_id, request_hash, lease_ms, timeout_ms):
         if (any(not isinstance(x, str) or not x for x in (owner, run_id, user_id, request_hash))
@@ -135,6 +150,7 @@ class ScoringReceipts:
                 ON CONFLICT (owner_id, run_id) DO NOTHING RETURNING attempt
             """, (owner, run_id, user_id, request_hash, attempt, lease_ms, budget)).fetchone()
             if inserted:
+                db.execute("INSERT INTO scoring_live_attempts (attempt, reader_key) VALUES (%s, %s)", (attempt, reader_key))
                 return Reservation(attempt=str(attempt))
             row = db.execute("""
                 SELECT user_id, request_hash, state, response, failure, lease_until, deadline
@@ -163,6 +179,7 @@ class ScoringReceipts:
                     response = NULL, failure = NULL
                 WHERE owner_id = %s AND run_id = %s
             """, (attempt, lease_ms, budget, owner, run_id))
+            db.execute("INSERT INTO scoring_live_attempts (attempt, reader_key) VALUES (%s, %s)", (attempt, reader_key))
         return Reservation(attempt=str(attempt))
 
     def renew(self, *, owner, run_id, attempt, lease_ms):
@@ -180,7 +197,7 @@ class ScoringReceipts:
         if not changed:
             raise LostLease("receipt ownership expired or changed")
 
-    def ensure_owned(self, *, owner, run_id, attempt):
+    def ensure_owned(self, *, owner, run_id, attempt, user_id=None):
         """Fail closed when a worker is expired, reclaimed, or deleted."""
         with self._connection() as db:
             self._check_key(db)
@@ -189,6 +206,10 @@ class ScoringReceipts:
                 WHERE owner_id = %s AND run_id = %s AND attempt = %s AND state = 'running'
                     AND lease_until > clock_timestamp() AND deadline > clock_timestamp()
             """, (owner, run_id, attempt)).fetchone()
+            if not row and user_id is not None and db.execute(
+                    "SELECT 1 FROM scoring_deleted_readers WHERE reader_key = %s",
+                    (self._reader_key(owner, user_id),)).fetchone():
+                raise ReaderDeleted("reader has been erased")
         if not row:
             raise LostLease("receipt ownership expired or changed")
 
@@ -210,6 +231,8 @@ class ScoringReceipts:
                 RETURNING attempt
             """, (state, Jsonb(response) if response is not None else None,
                    Jsonb(failure) if failure is not None else None, owner, run_id, attempt)).fetchone()
+            if changed:
+                db.execute("DELETE FROM scoring_live_attempts WHERE attempt = %s", (attempt,))
         if not changed:
             raise LostLease("receipt ownership expired or changed")
 
@@ -232,6 +255,57 @@ class ScoringReceipts:
             db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (reader_key,))
             db.execute("INSERT INTO scoring_deleted_readers (reader_key) VALUES (%s) ON CONFLICT DO NOTHING", (reader_key,))
             return db.execute("DELETE FROM scoring_receipts WHERE owner_id = %s AND user_id = %s", (owner, user_id)).rowcount
+
+    def ensure_reader_active(self, *, owner, user_id):
+        with self._connection() as db:
+            self._check_key(db)
+            if db.execute("SELECT 1 FROM scoring_deleted_readers WHERE reader_key = %s",
+                          (self._reader_key(owner, user_id),)).fetchone():
+                raise ReaderDeleted("reader has been erased")
+
+    def _erasure_status(self, db, *, key, user_id):
+        db.execute("""
+            UPDATE scoring_deleted_readers SET completed_at = clock_timestamp()
+            WHERE reader_key = %s AND deletion_id IS NOT NULL AND completed_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM scoring_live_attempts WHERE reader_key = %s)
+        """, (key, key))
+        row = db.execute("SELECT deletion_id, deleted_at, completed_at FROM scoring_deleted_readers "
+                         "WHERE reader_key = %s AND deletion_id IS NOT NULL", (key,)).fetchone()
+        if row is None:
+            return None
+        deletion, blocked, completed = row
+        timestamp = lambda value: value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        return {"contract_version": "mindplex-reader-erasure.v1", "user_id": user_id,
+                "deletion_id": str(deletion), "state": "completed" if completed else "purging",
+                "blocked_at": timestamp(blocked), "completed_at": timestamp(completed) if completed else None}
+
+    def start_erasure(self, *, owner, user_id):
+        key = self._reader_key(owner, user_id)
+        with self._connection() as db:
+            self._check_key(db)
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+            db.execute("""
+                INSERT INTO scoring_deleted_readers (reader_key, deletion_id) VALUES (%s, %s)
+                ON CONFLICT (reader_key) DO UPDATE SET deletion_id = COALESCE(scoring_deleted_readers.deletion_id, EXCLUDED.deletion_id)
+            """, (key, uuid4()))
+            db.execute("DELETE FROM scoring_receipts WHERE owner_id = %s AND user_id = %s", (owner, user_id))
+            return self._erasure_status(db, key=key, user_id=user_id)
+
+    def get_erasure(self, *, owner, user_id):
+        key = self._reader_key(owner, user_id)
+        with self._connection() as db:
+            self._check_key(db)
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+            return self._erasure_status(db, key=key, user_id=user_id)
+
+    def retire_attempt(self, *, owner, user_id, attempt):
+        """Acknowledge worker cleanup after the isolated process group exits."""
+        key = self._reader_key(owner, user_id)
+        with self._connection() as db:
+            self._check_key(db)
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+            db.execute("DELETE FROM scoring_live_attempts WHERE attempt = %s AND reader_key = %s", (attempt, key))
+            self._erasure_status(db, key=key, user_id=user_id)
 
 
 def run_scoring(receipts, *, owner, request, score, validate, lease_ms, remaining_ms,
@@ -269,6 +343,10 @@ def run_scoring(receipts, *, owner, request, score, validate, lease_ms, remainin
     except Exception as error:
         from .checked_query import ProofBudgetExceeded
         from .grounded_proofs import ProofSearchExhausted
+        from .scoring_worker import WorkerCleanupIncomplete
+        if isinstance(error, WorkerCleanupIncomplete):
+            # Never acknowledge an attempt while its worker may still run.
+            raise
         retryable = isinstance(error, TimeoutError)
         failure_code = ("reasoning_timeout" if retryable else
                         "limit_exceeded" if isinstance(error, (ProofBudgetExceeded, ProofSearchExhausted)) else "reasoning_failed")
@@ -278,9 +356,14 @@ def run_scoring(receipts, *, owner, request, score, validate, lease_ms, remainin
                             retryable=retryable)
         except LostLease:
             # Expired or reclaimed attempts cannot record even their failure.
-            pass
+            receipts.retire_attempt(owner=owner, user_id=user_id, attempt=claim.attempt)
         raise
-    receipts.finish(owner=owner, run_id=run_id, attempt=claim.attempt, response=response)
+    try:
+        receipts.finish(owner=owner, run_id=run_id, attempt=claim.attempt, response=response)
+    except LostLease:
+        receipts.retire_attempt(owner=owner, user_id=user_id, attempt=claim.attempt)
+        receipts.ensure_reader_active(owner=owner, user_id=user_id)
+        raise
     return response
 
 
@@ -293,7 +376,8 @@ def run_isolated_scoring(receipts, *, owner, request, score, validate, lease_ms,
 
     def ensure_active(data, attempt):
         try:
-            receipts.ensure_owned(owner=owner, run_id=data["score_run_id"], attempt=attempt)
+            receipts.ensure_owned(owner=owner, run_id=data["score_run_id"], attempt=attempt,
+                                  user_id=data["user_id"])
         except LostLease:
             if time.monotonic() >= deadline:
                 raise TimeoutError("scoring deadline expired") from None

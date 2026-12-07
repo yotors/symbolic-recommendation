@@ -259,8 +259,64 @@ def test_delete_cancels_an_active_isolated_worker(store, tmp_path):
             time.sleep(0.05)
         assert marker.exists(), "isolated worker did not start"
         assert store.delete_reader(owner="owner", user_id="7") == 1
-        with pytest.raises(LostLease):
+        with pytest.raises(ReaderDeleted):
             task.result(timeout=5)
+
+
+def test_erasure_waits_for_isolated_worker_cleanup_across_replicas(store, tmp_path):
+    marker = tmp_path / "started-erasure"
+    request = {"score_run_id": "active-erasure", "user_id": "7", "marker": str(marker)}
+    replica = ScoringReceipts(store.dsn, deletion_key=KEY)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(run_isolated_scoring, store, owner="owner", request=request,
+                           score=score_hangs_mark, validate=lambda *_: None,
+                           lease_ms=15000, remaining_ms=15000)
+        until = time.monotonic() + 8
+        while not marker.exists() and time.monotonic() < until:
+            time.sleep(0.05)
+        assert marker.exists()
+        pending = replica.start_erasure(owner="owner", user_id="7")
+        assert pending["state"] == "purging" and pending["completed_at"] is None
+        assert replica.start_erasure(owner="owner", user_id="7")["deletion_id"] == pending["deletion_id"]
+        with pytest.raises(ReaderDeleted):
+            task.result(timeout=5)
+        finished = replica.get_erasure(owner="owner", user_id="7")
+        assert finished["state"] == "completed" and finished["completed_at"] is not None
+        assert finished["deletion_id"] == pending["deletion_id"]
+        with psycopg.connect(store.dsn) as db:
+            assert db.execute("SELECT count(*) FROM scoring_receipts").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM scoring_live_attempts").fetchone()[0] == 0
+        with pytest.raises(ReaderDeleted):
+            store.reserve(owner="owner", run_id="new", user_id="7", request_hash="h", lease_ms=5000, timeout_ms=10000)
+        assert replica.get_erasure(owner="other-owner", user_id="7") is None
+
+
+def test_erasure_waits_for_every_stale_attempt_to_be_retired(store):
+    first = reserve(store)
+    expire(store, "lease_until")
+    second = reserve(store)
+    status = store.start_erasure(owner="owner", user_id="reader")
+    assert status["state"] == "purging"
+    store.retire_attempt(owner="owner", user_id="reader", attempt=second.attempt)
+    assert store.get_erasure(owner="owner", user_id="reader")["state"] == "purging"
+    store.retire_attempt(owner="owner", user_id="reader", attempt=first.attempt)
+    assert store.get_erasure(owner="owner", user_id="reader")["state"] == "completed"
+
+
+def test_unconfirmed_worker_cleanup_cannot_complete_erasure(store):
+    from recommendation.integrations.scoring_worker import WorkerCleanupIncomplete
+    request = {"score_run_id": "unsafe-cleanup", "user_id": "7"}
+    def cannot_confirm(_):
+        raise WorkerCleanupIncomplete("worker may still run")
+    with pytest.raises(WorkerCleanupIncomplete):
+        run_scoring(store, owner="owner", request=request, score=cannot_confirm,
+                    validate=lambda *_: None, lease_ms=5000, remaining_ms=10000)
+    status = store.start_erasure(owner="owner", user_id="7")
+    assert status["state"] == "purging"
+    with psycopg.connect(store.dsn) as db:
+        attempt = db.execute("SELECT attempt FROM scoring_live_attempts").fetchone()[0]
+    store.retire_attempt(owner="owner", user_id="7", attempt=str(attempt))
+    assert store.get_erasure(owner="owner", user_id="7")["state"] == "completed"
 
 
 def test_recreated_receipt_does_not_reuse_attempt_and_prune_preserves_running(store):

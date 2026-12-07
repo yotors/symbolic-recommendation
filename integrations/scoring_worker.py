@@ -15,6 +15,10 @@ class WorkerFailure(Exception):
     pass
 
 
+class WorkerCleanupIncomplete(WorkerFailure):
+    """The worker or its process group could not be confirmed terminated."""
+
+
 def _worker(pipe, function, request):
     try:
         if os.name == "posix":
@@ -98,13 +102,19 @@ def run_isolated(function, request, *, timeout_ms, ensure_active=None):
         receiver.close()
         sender.close()
         if process.pid is not None:
+            kill_error = None
             if ready and os.name == "posix":
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except OSError as error:
+                    kill_error = error
             elif process.is_alive():
-                process.kill()
+                try:
+                    process.kill()
+                except OSError as error:
+                    kill_error = error
             process.join(1)
-            if process.is_alive():
-                raise WorkerFailure("scoring worker could not be terminated")
+            if process.is_alive() or kill_error is not None:
+                raise WorkerCleanupIncomplete("scoring worker could not be terminated") from kill_error
