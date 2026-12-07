@@ -4,7 +4,7 @@ import pytest
 
 from recommendation.app.server import IsolatedPeTTaChainer, proof_tv
 from recommendation.integrations.rule_hash import scoring_input_hash
-from recommendation.integrations.grounded_proofs import pair_proofs, point_proofs
+from recommendation.integrations.grounded_proofs import _proof_fact_ids, pair_proofs, point_proofs
 from recommendation.integrations.grounded_rank import score_grounded
 from recommendation.integrations.mindplex_facts import pair_workspace
 from recommendation.integrations.scoring_contract import validate_slate
@@ -14,6 +14,11 @@ from recommendation.tests.integration.test_mindplex_facts import _inputs
 def _read(count):
     return {"query_version": "v1", "watermark": "2026-12-07T00:00:00Z",
             "data_watermark": None, "fact_count": count, "truncated": False}
+
+
+def test_quoted_label_cannot_forge_a_proof_fact_reference():
+    proof = '(: (by input_fact_2 rule) (Format candidate_1 "input_fact_99 \\\"input_fact_88\\\"") (STV 1 1))'
+    assert _proof_fact_ids(proof) == ["2"]
 
 
 def _request():

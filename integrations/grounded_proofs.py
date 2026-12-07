@@ -19,6 +19,13 @@ def _valid_id(value):
             and int(value) <= 9223372036854775807)
 
 
+def _proof_fact_ids(proof):
+    # Labels are data and may contain text that resembles a fact ID.
+    # Only unquoted proof atoms can establish source provenance.
+    atoms = re.sub(r'"(?:\\.|[^"\\])*"', '""', proof)
+    return sorted(set(re.findall(r"\binput_fact_([1-9][0-9]*)\b", atoms)), key=int)
+
+
 def _point_roots(candidate_ids, rules):
     roots = []
     for post_id in candidate_ids:
@@ -79,7 +86,7 @@ def _query(engine, *, statements, sources, roots, result, input_fact_ids,
         raise RuntimeError("incomplete proof results")
     for (case, rule_id, _), proofs in zip(roots, groups):
         for proof in proofs:
-            references = sorted(set(re.findall(r"\binput_fact_([1-9][0-9]*)\b", proof)), key=int)
+            references = _proof_fact_ids(proof)
             if not references or not set(references) <= input_fact_ids:
                 raise RuntimeError("proof has unresolved input fact provenance")
             if not STV_RE.findall(proof):
