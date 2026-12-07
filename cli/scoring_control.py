@@ -1,0 +1,121 @@
+"""Authenticated rule-library reads and reader deletion for the scorer."""
+
+import argparse
+import hmac
+import json
+import os
+import re
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+import psycopg
+
+from ..integrations.rule_artifacts import RuleArtifacts
+from ..integrations.scoring_receipts import ScoringReceipts
+
+_USER = re.compile(r"[1-9][0-9]*\Z")
+
+
+def handler_for(*, artifacts, receipts, owner, token):
+    if (not isinstance(token, str) or len(token.encode()) < 32 or not owner
+            or any(character in token for character in "\r\n")):
+        raise ValueError("stable owner and bearer token of at least 32 bytes are required")
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(20)
+
+        def log_message(self, *_args):
+            pass
+
+        def send_json(self, status, payload):
+            data = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def authorized(self):
+            supplied = self.headers.get("Authorization", "")
+            if not hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
+                self.send_error_json(401, "unauthorized", "Authentication failed")
+                return False
+            return True
+
+        def send_error_json(self, status, code, message):
+            request_id = self.headers.get("X-Request-ID", "")
+            if not re.fullmatch(r"[A-Za-z0-9._:-]{1,200}", request_id):
+                request_id = uuid.uuid4().hex
+            self.send_json(status, {"error": {"code": code, "message": message, "request_id": request_id}})
+
+        def do_GET(self):
+            if not self.authorized():
+                return
+            prefix = "/v1/recommendation/rule-libraries/"
+            path = urlsplit(self.path)
+            if path.query or not path.path.startswith(prefix):
+                return self.send_error_json(404, "not_found", "Rule library not found")
+            try:
+                result = artifacts.get(owner=owner, artifact_id=path.path[len(prefix):])
+            except ValueError:
+                return self.send_error_json(400, "invalid_artifact_id", "Invalid rule library ID")
+            except (psycopg.Error, RuntimeError):
+                return self.send_error_json(503, "rule_library_unavailable", "Rule library unavailable")
+            if result is None:
+                return self.send_error_json(404, "not_found", "Rule library not found")
+            self.send_json(200, result[0])
+
+        def do_DELETE(self):
+            if not self.authorized():
+                return
+            prefix = "/v1/recommendation/users/"
+            path = urlsplit(self.path)
+            user = path.path[len(prefix):] if path.path.startswith(prefix) else ""
+            if (path.query or not _USER.fullmatch(user) or len(user) > 19
+                    or int(user) > 9223372036854775807):
+                return self.send_error_json(400, "invalid_user_id", "Invalid reader ID")
+            try:
+                receipts.delete_reader(owner=owner, user_id=user)
+            except (psycopg.Error, RuntimeError):
+                return self.send_error_json(503, "database_unavailable", "Deletion storage unavailable")
+            self.send_json(200, {"status": "deleted", "user_id": user})
+
+        def do_POST(self):
+            if not self.authorized():
+                return
+            self.send_error_json(501, "not_implemented", "Scoring endpoint is not available in the control service")
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=7072)
+    args = parser.parse_args()
+    dsn = os.environ.get("SCORER_DATABASE_URL", "")
+    token = os.environ.get("SCORER_SERVICE_TOKEN", "")
+    owner = os.environ.get("SCORER_SERVICE_OWNER", "")
+    if not dsn or not 1 <= args.port <= 65535:
+        parser.error("SCORER_DATABASE_URL and a valid port are required")
+    try:
+        deletion_key = bytes.fromhex(os.environ.get("SCORER_DELETION_KEY_HEX", ""))
+        receipts = ScoringReceipts(dsn, deletion_key=deletion_key)
+        artifacts = RuleArtifacts(dsn)
+        handler = handler_for(artifacts=artifacts, receipts=receipts, owner=owner, token=token)
+    except ValueError as error:
+        parser.error(str(error))
+    receipts.initialize()
+    artifacts.initialize()
+    server = ThreadingHTTPServer((args.host, args.port), handler)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
