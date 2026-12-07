@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 import hmac
 import re
 
-from .mindplex_facts import candidate_workspace
+from .mindplex_facts import candidate_workspace, history_workspace
 from .rule_hash import scoring_input_hash
 
 _TOKEN = re.compile(r"[A-Za-z0-9._:-]{1,200}\Z")
@@ -40,7 +40,7 @@ def _read(value, *, expected, complete, extra=frozenset()):
         raise ValueError("invalid data watermark")
 
 
-def validate_slate(request, descriptor):
+def validate_slate(request, descriptor, *, needed_features=frozenset()):
     """Return the grounded input workspace after rejecting invalid v1 input."""
     if not isinstance(request, dict) or request.keys() != _FIELDS or not isinstance(descriptor, dict):
         raise ValueError("invalid request fields")
@@ -102,7 +102,11 @@ def validate_slate(request, descriptor):
     if not descriptor.get("requires_history_content") and (
             history["selected_post_ids"] or history["omitted_post_ids"] or request["history_content_facts"]):
         raise ValueError("artifact does not accept history content")
-    return candidate_workspace(user_id=request["user_id"], candidate_ids=request["candidate_post_ids"],
-                               history_ids=history["selected_post_ids"], user_facts=request["user_facts"],
-                               candidate_facts=request["candidate_content_facts"],
-                               history_facts=request["history_content_facts"])
+    inputs = {"user_id": request["user_id"], "candidate_ids": request["candidate_post_ids"],
+              "history_ids": history["selected_post_ids"], "user_facts": request["user_facts"],
+              "candidate_facts": request["candidate_content_facts"],
+              "history_facts": request["history_content_facts"]}
+    statements, features = candidate_workspace(**inputs)
+    return history_workspace(statements=statements, features=features, needed_features=needed_features, **{
+        key: inputs[key] for key in ("user_id", "candidate_ids", "history_ids", "user_facts", "history_facts")
+    }), features

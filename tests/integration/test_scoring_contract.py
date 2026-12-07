@@ -5,6 +5,7 @@ import pytest
 from recommendation.app.server import IsolatedPeTTaChainer, proof_tv
 from recommendation.integrations.rule_hash import scoring_input_hash
 from recommendation.integrations.grounded_proofs import pair_proofs, point_proofs
+from recommendation.integrations.grounded_rank import score_grounded
 from recommendation.integrations.mindplex_facts import pair_workspace
 from recommendation.integrations.scoring_contract import validate_slate
 from recommendation.tests.integration.test_mindplex_facts import _inputs
@@ -75,6 +76,15 @@ def test_bounded_search_must_not_be_interpreted_as_no_proof():
         assert bounded == [] and complete
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("premises", [[("entity_overlap", "high")],
+                                      [("topic", "topic:3"), ("long_affinity", "high")]])
+def test_unsupported_artifact_features_are_rejected_before_execution(premises):
+    request, descriptor = _request()
+    model = {"point_rules": [{"premises": premises}], "pair_rules": []}
+    with pytest.raises(ValueError, match="unsupported grounded features"):
+        score_grounded(None, request=request, descriptor=descriptor, model=model)
 
 
 def test_grounded_model_channels_preserve_input_truth_and_fact_identity():

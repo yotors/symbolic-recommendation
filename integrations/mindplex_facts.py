@@ -107,7 +107,93 @@ def candidate_workspace(**inputs):
     return statements, features
 
 
-def pair_workspace(candidate_ids, statements, features):
+def history_workspace(*, statements, features, user_id, candidate_ids, history_ids,
+                      user_facts, history_facts, needed_features=None):
+    """Derive affinity from a complete, unambiguous selected view history.
+
+    History IDs are newest first. A partial or mixed-action history is not a
+    complete view history, so no aggregate is asserted in that case. The
+    snapshot selection is bounded; these features describe that selection,
+    not the reader's entire lifetime history.
+    """
+    result = list(statements)
+    size_bytes = sum(len(statement.encode("utf-8")) for statement in result)
+    def append(statement):
+        nonlocal size_bytes
+        size_bytes += len(statement.encode("utf-8"))
+        if size_bytes > 2 * 1024 * 1024:
+            raise ValueError("serialized history workspace exceeds limit")
+        result.append(statement)
+    needed = ({"long_affinity", "recent_affinity", "pair_long_affinity", "pair_recent_affinity"}
+              if needed_features is None else set(needed_features))
+    if not history_ids or not needed:
+        return result
+    views = {}
+    topics = {}
+    for fact in user_facts:
+        if fact["predicate"] == "viewed" and fact["object"].startswith("post:"):
+            views.setdefault(fact["object"][5:], []).append(fact)
+    for fact in history_facts:
+        if fact["linkType"] == "Inheritance" and fact["object"].startswith("topic:"):
+            topics.setdefault(fact["subject"][5:], []).append(fact)
+    if any(len(views.get(post, [])) != 1 or len(topics.get(post, [])) != 1
+           for post in history_ids):
+        return result
+    quote = lambda value: json.dumps(value, ensure_ascii=False)
+    def history_premises(selected):
+        return [term for post in selected for term in (
+            f'(Evaluation "viewed" {quote("user:" + user_id)} {quote("post:" + post)})',
+            f'(Inheritance {quote("post:" + post)} {quote(topics[post][0]["object"])})')]
+
+    windows = [(name, window, selected) for name, window, selected in
+               (("Long_Affinity", "long", history_ids), ("Recent_Affinity", "recent", history_ids[:5]))
+               if name.lower() in needed or "pair_" + name.lower() in needed]
+    for _, window, selected in windows:
+        append(f'(: (no_inverse selected_history_{window}) '
+               f'(Implication (And {" ".join(history_premises(selected))}) (Viewed_History history_{window})) '
+               '(CTV (STV 1.0 1.0) (STV 0.0 1.0)))')
+
+    candidate_topics = {}
+    for candidate in candidate_ids:
+        values = [item for item in features.get(candidate, []) if item["predicate"] == "Topic"]
+        if len(values) != 1:
+            continue
+        topic = quote(values[0]["value"])
+        candidate_topics[candidate] = topic
+        for name, window, selected in windows:
+            if name.lower() not in needed:
+                continue
+            premises = [f'(Topic candidate_{candidate} {topic})', f'(Viewed_History history_{window})']
+            labels = " ".join(quote(topics[post][0]["object"]) for post in selected)
+            value = f'(recommendation-affinity {topic} (quote ({labels})))'
+            append(
+                f'(: (no_inverse history_{name}_{candidate}) '
+                f'(Implication (And {" ".join(premises)}) '
+                f'({name} candidate_{candidate} {value})) '
+                '(CTV (STV 1.0 1.0) (STV 0.0 1.0)))'
+            )
+    for left in candidate_topics:
+        for right in candidate_topics:
+            if left == right:
+                continue
+            left_topic, right_topic = candidate_topics[left], candidate_topics[right]
+            for name, window, selected in windows:
+                if "pair_" + name.lower() not in needed:
+                    continue
+                labels = " ".join(quote(topics[post][0]["object"]) for post in selected)
+                comparison = f'(recommendation-affinity-comparison {left_topic} {right_topic} (quote ({labels})))'
+                premises = [f'(Topic candidate_{left} {left_topic})', f'(Topic candidate_{right} {right_topic})',
+                            f'(Viewed_History history_{window})']
+                append(
+                    f'(: (no_inverse history_pair_{name}_{left}_{right}) '
+                    f'(Implication (And {" ".join(premises)}) '
+                    f'(Pair_{name} pair_{left}_{right} {comparison})) '
+                    '(CTV (STV 1.0 1.0) (STV 0.0 1.0)))'
+                )
+    return result
+
+
+def pair_workspace(candidate_ids, statements, features, needed_features=None):
     """Add native comparisons only when each candidate has one unambiguous label."""
     if (not isinstance(candidate_ids, list) or len(candidate_ids) > 50
             or any(not _id(value) for value in candidate_ids)
@@ -115,23 +201,32 @@ def pair_workspace(candidate_ids, statements, features):
             or not isinstance(features, dict)):
         raise ValueError("invalid pair workspace input")
     result = list(statements)
+    size_bytes = sum(len(statement.encode("utf-8")) for statement in result)
+    needed = ({"pair_same_topic", "pair_same_subcategory"} if needed_features is None
+              else set(needed_features))
     for left in candidate_ids:
         for right in candidate_ids:
             if left == right:
                 continue
             pair = f"pair_{left}_{right}"
             for predicate in ("Topic", "Subcategory"):
+                if ("pair_same_topic" if predicate == "Topic" else "pair_same_subcategory") not in needed:
+                    continue
                 values = [{item["value"] for item in features.get(post, [])
                            if item["predicate"] == predicate} for post in (left, right)]
                 if any(len(value) != 1 for value in values):
                     continue
                 left_value, right_value = (json.dumps(next(iter(value)), ensure_ascii=False) for value in values)
                 comparison = "Pair_Same_Topic" if predicate == "Topic" else "Pair_Same_Subcategory"
-                result.append(
+                statement = (
                     f'(: (no_inverse compare_{predicate}_{left}_{right}) '
                     f'(Implication (And ({predicate} candidate_{left} {left_value}) '
                     f'({predicate} candidate_{right} {right_value})) '
                     f'({comparison} {pair} (if (== {left_value} {right_value}) "same" "different"))) '
                     '(CTV (STV 1.0 1.0) (STV 0.0 1.0)))'
                 )
+                size_bytes += len(statement.encode("utf-8"))
+                if size_bytes > 2 * 1024 * 1024:
+                    raise ValueError("serialized pair workspace exceeds limit")
+                result.append(statement)
     return result
