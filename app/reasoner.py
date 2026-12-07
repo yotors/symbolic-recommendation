@@ -55,6 +55,10 @@ def _scoring_worker(connection, statements, mutations=()):
                 elif command=="query_many":
                     queries,steps=payload
                     result=engine.query_many(queries,steps=steps,timeout_sec=0)
+                elif command=="query_many_checked":
+                    from ..integrations.checked_query import query_many_checked
+                    queries,steps=payload
+                    result=query_many_checked(engine,queries,steps)
                 elif command=="stop":
                     connection.send(("ok",None)); break
                 else:
@@ -335,6 +339,10 @@ class IsolatedPeTTaChainer:
         return self._rpc(
             "query_many",(list(atoms),int(steps)),timeout_sec=timeout_sec
         )
+
+    def query_many_checked(self,atoms,steps=100,timeout_sec=None):
+        """Return native results together with unpruned agenda telemetry."""
+        return self._rpc("query_many_checked",(list(atoms),steps),timeout_sec=timeout_sec)
 
     def close(self):
         with self._lock:
