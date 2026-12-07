@@ -4,7 +4,9 @@ from copy import deepcopy
 import hashlib
 import hmac
 import json
+import math
 import re
+import struct
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -13,6 +15,14 @@ import rfc8785
 from .rule_hash import source_facts_hash
 
 _TOKEN = re.compile(r"[A-Za-z0-9._:-]{1,200}\Z")
+
+
+def _same_database_real(left, right):
+    """Compare values as PostgreSQL REAL (IEEE 754 binary32)."""
+    if any(type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
+           for value in (left, right)):
+        return False
+    return struct.pack("!f", left) == struct.pack("!f", right)
 
 
 def _verify_sources(model, rows, version):
@@ -51,7 +61,9 @@ def _verify_sources(model, rows, version):
         raise ValueError("source and compiled rule counts differ")
     for row in rows:
         actual = expected.pop(row["subject"], None)
-        if actual != (row["object"], row["stvStrength"], row["stvConfidence"]):
+        if (actual is None or actual[0] != row["object"]
+                or not _same_database_real(actual[1], row["stvStrength"])
+                or not _same_database_real(actual[2], row["stvConfidence"])):
             raise ValueError("source row does not match compiled rule and truth value")
     if expected:
         raise ValueError("compiled rules lack matching source rows")
@@ -61,6 +73,44 @@ def _validate_native_model(model):
     from .mindplex import MindplexScorer
     scorer = MindplexScorer(model)
     scorer.close()
+
+
+def _verify_model_digest(model):
+    payload = {key: value for key, value in model.items() if key != "model_sha256"}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    if not hmac.compare_digest(str(model.get("model_sha256", "")), digest):
+        raise ValueError("model digest does not match its content")
+
+
+def prepare_source_rows(model, *, version, source="recommendation-miner@v1"):
+    """Prepare candidate rows; the backend assigns IDs on staging/activation."""
+    if not isinstance(model, dict) or not isinstance(source, str) or not source:
+        raise ValueError("invalid candidate rule metadata")
+    points, pairs = model.get("point_rules"), model.get("pair_rules")
+    point_sources, pair_sources = model.get("compiled_point_rules"), model.get("compiled_pair_rules")
+    if not all(isinstance(value, list) for value in (points, pairs, point_sources, pair_sources)):
+        raise ValueError("invalid model rules")
+    if len(point_sources) != len(points) or len(pair_sources) < len(pairs) or not 1 <= len(points) + len(pairs) <= 1000:
+        raise ValueError("invalid model source count")
+    rows = []
+    for rule, statement, pair in [*(zip(points, point_sources, [False] * len(points))),
+                                  *(zip(pairs, pair_sources[:len(pairs)], [True] * len(pairs)))]:
+        if not isinstance(rule, dict):
+            raise ValueError("invalid model rule")
+        rows.append({"linkType": "Implication", "subject": rule.get("variant_id") if pair else rule.get("id"),
+                     "predicate": None, "object": statement,
+                     "stvStrength": rule.get("proof_strength", rule.get("strength")) if pair else rule.get("strength"),
+                     "stvConfidence": rule.get("proof_confidence", rule.get("confidence")) if pair else rule.get("confidence"),
+                     "source": source, "ruleStatus": "candidate", "ruleVersion": version})
+    _verify_sources(model, rows, version)
+    _verify_model_digest(model)
+    # Validate the row schema and STVs without claiming these temporary IDs
+    # are the IDs the backend will assign during activation.
+    checked = [{**row, "id": str(index), "namespace": "rules:global", "ruleStatus": "active"}
+               for index, row in enumerate(rows, 1)]
+    source_facts_hash(checked, version=version, count=len(checked))
+    return rows
 
 
 class RuleArtifacts:
@@ -89,11 +139,7 @@ class RuleArtifacts:
         model, rows = deepcopy(model), deepcopy(rows)
         source_hash = source_facts_hash(rows, version=version, count=len(rows))
         _verify_sources(model, rows, version)
-        payload = {key: value for key, value in model.items() if key != "model_sha256"}
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                                           ensure_ascii=False, allow_nan=False).encode()).hexdigest()
-        if not hmac.compare_digest(str(model.get("model_sha256", "")), digest):
-            raise ValueError("model digest does not match its content")
+        _verify_model_digest(model)
         _validate_native_model(model)
         metadata = {"namespace": "rules:global", "version": version,
                     "source_facts_hash": source_hash, "rule_count": len(rows),

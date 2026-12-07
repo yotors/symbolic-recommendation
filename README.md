@@ -59,8 +59,17 @@ their live attempts. Run behind
 TLS outside loopback. Its scoring POST implements the experimental
 `grounded-balanced-rank.v2` policy and `mindplex-serializer.v1` for compatible
 published artifacts. A service process admits one scoring operation at a time
-and rejects additional work with HTTP 429. Publish a compatible model and its
-matching active source rows to the scorer's database with:
+and rejects additional work with HTTP 429. Prepare candidate source rows for
+the backend from a compatible model without writing to either database:
+
+```bash
+python -m recommendation.cli.publish_rule_artifact --model model.json \
+  --prepare --version 1 > candidate-rules.json
+```
+
+After the backend stages and activates those rules, retrieve the actual active
+rows (including their assigned IDs), then publish the matching artifact to the
+scorer's database:
 
 ```bash
 python -m recommendation.cli.publish_rule_artifact --model model.json \
@@ -80,6 +89,9 @@ pair comparisons with source fact IDs and original STVs. History affinity is
 only asserted when every selected history post has one view and one topic fact;
 missing or ambiguous history remains unknown. Point and pair proof roots can
 share a single checked query and feed the champion's balanced-family tournament.
+History metadata distinguishes the source count from the submitted selection;
+partial history is accepted but cannot produce complete-history affinity.
+The v2 scorer canonicalizes candidates and unordered fact inputs before inference.
 The new point tie-break uses native proof STVs and is not yet benchmarked.
 The policy rejects unsupported feature families and conjunctions whose
 premises reuse history evidence. Reader summaries, skips and other actions are

@@ -10,11 +10,14 @@ import sys
 import threading
 from http.server import ThreadingHTTPServer
 
+import psycopg
+
 from recommendation.cli.scoring_control import handler_for
 from recommendation.integrations.rule_artifacts import RuleArtifacts
 from recommendation.integrations.rule_hash import scoring_input_hash
 from recommendation.integrations.scoring_response import POLICY, SERIALIZER
 from recommendation.tests.integration.test_scoring_contract import _request
+from recommendation.tests.integration.test_mindplex_facts import _fact
 from recommendation.tests.integration.test_scoring_receipts import store
 
 
@@ -47,13 +50,23 @@ def test_real_http_scoring_and_exact_retry(store, tmp_path):
     model["model_sha256"] = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
                                                        ensure_ascii=False, allow_nan=False).encode()).hexdigest()
     version = model["source_rule_version"]
-    row = {"id": "1", "namespace": "rules:global", "linkType": "Implication", "subject": rule["id"],
-           "predicate": None, "object": source, "ruleStatus": "active", "ruleVersion": version,
-           "stvStrength": rule["strength"], "stvConfidence": rule["confidence"], "source": "test-miner@v1"}
     catalog = RuleArtifacts(store.dsn)
     catalog.initialize()
     model_file, rows_file = tmp_path / "model.json", tmp_path / "rows.json"
     model_file.write_text(json.dumps(model), encoding="utf-8")
+    staged = subprocess.run([sys.executable, "-m", "recommendation.cli.publish_rule_artifact",
+                             "--model", str(model_file), "--prepare", "--version", str(version)],
+                            cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=30)
+    assert staged.returncode == 0, staged.stderr
+    proposed = json.loads(staged.stdout)
+    assert proposed["namespace"] == "rules:global" and proposed["facts"][0]["ruleStatus"] == "candidate"
+    # Activation assigns the active row ID; here it is controlled test data.
+    row = {**proposed["facts"][0], "id": "1", "namespace": "rules:global", "ruleStatus": "active"}
+    # Mindplex stores STVs in PostgreSQL REAL columns.
+    with psycopg.connect(store.dsn) as db:
+        row["stvStrength"], row["stvConfidence"] = db.execute(
+            "SELECT %s::real::double precision, %s::real::double precision",
+            (row["stvStrength"], row["stvConfidence"])).fetchone()
     rows_file.write_text(json.dumps([row]), encoding="utf-8")
     published = subprocess.run([sys.executable, "-m", "recommendation.cli.publish_rule_artifact",
                                 "--model", str(model_file), "--source-rows", str(rows_file), "--version", str(version)],
@@ -98,6 +111,17 @@ def test_real_http_scoring_and_exact_retry(store, tmp_path):
         assert response["results"][0]["fired_rule_ids"] == [rule["id"]]
         assert response["results"][0]["proofs"][0]["fact_ids"] == ["2"]
         assert send(request) == (200, response)
+        partial = json.loads(json.dumps(request))
+        partial["score_run_id"] = "limited-history"
+        partial["user_facts"].append(_fact("11", "user:7", "Evaluation", "user:7", "viewed", "post:9", 1, 1))
+        partial["hydration"]["user"]["fact_count"] = 2
+        partial["history_content_facts"] = [_fact("12", "content", "Inheritance", "post:9", None, "topic:3", 1, 1)]
+        partial["hydration"]["history_content"].update(
+            selected_post_ids=["9"], fact_count=2, selected_fact_count=1, selection_limited=True,
+            post_interactions=[{"post_id": "9", "last_interaction_at": "2026-12-06T00:00:00Z"}])
+        partial["input_hash"] = scoring_input_hash(partial)
+        limited_status, limited_result = send(partial)
+        assert limited_status == 200 and limited_result["results"][0]["status"] == "proved"
         changed = json.loads(json.dumps(request))
         changed["limits"]["execution_timeout_ms"] = 14000
         assert send(changed)[0] == 409
