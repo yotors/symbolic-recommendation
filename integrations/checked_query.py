@@ -16,9 +16,36 @@ _SOURCE_HASHES = {
     "chainer_types.metta": "7e39585ca18a0d74a639861ec81cab927f83058a8348e8f6aa9fe407ed0a0c1a",
 }
 _STATUS = re.compile(r"\(query-status ([0-9]+) ([0-9]+) ([0-9]+) \(([0-9 ]*)\)\)\Z")
+_NEXT_PID = "(= (next-pid) (next-search-id bwd_pid))"
+_LIMITED_NEXT_PID = (
+    "(= (next-pid) (let* "
+    "(($n (if-error-number (car-atom (collapse (catch (get-state bwd_pid)))) 0)) "
+    "($limit (if-error-number (car-atom (collapse (catch (get-state recommendation_proof_limit)))) 0))) "
+    "(if (< $n $limit) (next-search-id bwd_pid) (recommendation-proof-budget-exceeded))))"
+)
 
 
-def query_many_checked(engine, atoms, steps):
+class ProofBudgetExceeded(RuntimeError):
+    def __init__(self, allocated):
+        self.allocated = allocated
+        super().__init__(f"native proof-node budget reached after {allocated} allocations")
+
+
+def _install_proof_limit(engine):
+    if getattr(engine, "_recommendation_proof_limit_loaded", False):
+        return
+    import janus_swi as janus
+    janus.consult(str(Path(__file__).resolve().parents[1] / "miner/scoring_proof_budget.pl"))
+    janus.query_once("register_fun('recommendation-proof-budget-exceeded')")
+    engine.handler.process_metta_string("(: recommendation-proof-budget-exceeded (-[det]-> Number))")
+    removed = engine.handler.process_metta_string(f"!(remove-atom &self {_NEXT_PID})")
+    if removed != ["true"]:
+        raise RuntimeError("could not install native proof-node limit")
+    engine.handler.process_metta_string(_LIMITED_NEXT_PID)
+    engine._recommendation_proof_limit_loaded = True
+
+
+def query_many_checked(engine, atoms, steps, max_proof_nodes=None):
     """Return proof rows, consumed search expansions and pending agenda size.
 
     The PeTTa implementation is pinned because the checked runner mirrors its
@@ -27,6 +54,8 @@ def query_many_checked(engine, atoms, steps):
     """
     if type(steps) is not int or not 0 <= steps <= 20000:
         raise ValueError("checked query steps must be between 0 and 20000")
+    if max_proof_nodes is not None and (type(max_proof_nodes) is not int or not 0 <= max_proof_nodes <= 20000):
+        raise ValueError("invalid native proof-node budget")
     if not isinstance(atoms, list) or len(atoms) > 20000:
         raise ValueError("invalid checked query batch")
     if not atoms:
@@ -42,9 +71,23 @@ def query_many_checked(engine, atoms, steps):
         if not isinstance(atom, str):
             raise ValueError("invalid checked query")
         engine._validate("query", atom, atom, check_query)
-    raw = engine.handler.process_metta_string(
-        f'!(scoring-query-many-checked {steps} {engine.kb} ({" ".join(atoms)}))'
-    )
+    if max_proof_nodes is not None:
+        _install_proof_limit(engine)
+        engine.handler.process_metta_string(f"!(change-state! recommendation_proof_limit {max_proof_nodes})")
+    try:
+        raw = engine.handler.process_metta_string(
+            f'!(scoring-query-many-checked {steps} {engine.kb} ({" ".join(atoms)}))'
+        )
+    except Exception as error:
+        if max_proof_nodes is not None and "recommendation_proof_budget" in str(error):
+            values = engine.handler.process_metta_string("!(get-state bwd_pid)")
+            if values != [str(max_proof_nodes)]:
+                raise RuntimeError("native proof limit counter mismatch") from error
+            raise ProofBudgetExceeded(max_proof_nodes) from error
+        raise
+    finally:
+        if getattr(engine, "_recommendation_proof_limit_loaded", False):
+            engine.handler.process_metta_string("!(change-state! recommendation_proof_limit 2147483647)")
     statuses, rows = [], []
     for item in raw:
         match = _STATUS.fullmatch(str(item))

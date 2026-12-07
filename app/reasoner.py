@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import multiprocessing as mp
+from pathlib import Path
 import threading
 import time
 import traceback
@@ -26,6 +27,7 @@ def _scoring_worker(connection, statements, mutations=()):
     try:
         engine=PeTTaChainer()
         engine.set_backward_premise_prefilter(True)
+        engine.handler.load_metta_file(str(Path(__file__).resolve().parents[1] / "miner/scoring_history.metta"))
         engine.add_atoms_no_check(list(statements))
         # Replaying only parent-acknowledged mutations reconstructs the exact
         # committed scorer state after an outer-deadline abort.  The command
@@ -57,14 +59,18 @@ def _scoring_worker(connection, statements, mutations=()):
                     result=engine.query_many(queries,steps=steps,timeout_sec=0)
                 elif command=="query_many_checked":
                     from ..integrations.checked_query import query_many_checked
-                    queries,steps=payload
-                    result=query_many_checked(engine,queries,steps)
+                    queries,steps,max_proof_nodes=payload
+                    result=query_many_checked(engine,queries,steps,max_proof_nodes)
                 elif command=="stop":
                     connection.send(("ok",None)); break
                 else:
                     raise ValueError(f"unknown scoring-worker command: {command}")
                 connection.send(("ok",result))
             except BaseException as exc:
+                from ..integrations.checked_query import ProofBudgetExceeded
+                if isinstance(exc,ProofBudgetExceeded):
+                    connection.send(("proof_budget",exc.allocated))
+                    continue
                 connection.send(("error",f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"))
     except (EOFError,BrokenPipeError):
         pass
@@ -204,6 +210,9 @@ class IsolatedPeTTaChainer:
         except EOFError as exc:
             exit_code=process.exitcode
             raise RuntimeError(f"PeTTaChainer worker exited unexpectedly ({exit_code})") from exc
+        if status=="proof_budget":
+            from ..integrations.checked_query import ProofBudgetExceeded
+            raise ProofBudgetExceeded(payload)
         if status!="ok": raise RuntimeError(f"PeTTaChainer worker failure: {payload}")
         return payload
 
@@ -342,9 +351,9 @@ class IsolatedPeTTaChainer:
             "query_many",(list(atoms),int(steps)),timeout_sec=timeout_sec
         )
 
-    def query_many_checked(self,atoms,steps=100,timeout_sec=None):
+    def query_many_checked(self,atoms,steps=100,timeout_sec=None,max_proof_nodes=None):
         """Return native results together with unpruned agenda telemetry."""
-        return self._rpc("query_many_checked",(list(atoms),steps),timeout_sec=timeout_sec)
+        return self._rpc("query_many_checked",(list(atoms),steps,max_proof_nodes),timeout_sec=timeout_sec)
 
     def close(self):
         with self._lock:
