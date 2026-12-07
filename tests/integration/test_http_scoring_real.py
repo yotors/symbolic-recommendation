@@ -58,6 +58,8 @@ def test_real_http_scoring_and_exact_retry(store):
     request, _ = _request()
     request["scoring_policy_version"] = POLICY
     request["serializer_version"] = SERIALIZER
+    request["input_policy_version"] = "history-by-recency.v1"
+    request["hydration"]["history_content"]["post_interactions"] = []
     request["rule_library"] = {key: descriptor[key] for key in ("namespace", "version", "artifact_id", "sha256")}
     request["limits"] = {"execution_timeout_ms": 15000, "max_derivations": 20000}
     request["input_hash"] = scoring_input_hash(request)

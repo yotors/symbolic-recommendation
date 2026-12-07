@@ -51,13 +51,21 @@ HTTP contract.
 The optional `python -m recommendation.cli.scoring_control` service exposes
 authenticated rule-library reads and reader deletion, using
 `SCORER_DATABASE_URL`, `SCORER_SERVICE_OWNER`, `SCORER_SERVICE_TOKEN` (at least
-32 bytes), and a shared random 32-byte `SCORER_DELETION_KEY_HEX`. Its delete
-route is an integration proposal, not yet an agreed Mindplex API. Run behind
+32 bytes), and a shared random 32-byte `SCORER_DELETION_KEY_HEX`. The v1 reader
+erasure PUT/GET routes retain a permanent owner-scoped block and report purging
+until all tracked workers have stopped. If a service crashes without
+acknowledging worker cleanup, erasure remains purging for operator recovery;
+it is not marked complete solely because a lease expired. All replicas must be
+upgraded together before enabling erasure: older versions do not register
+their live attempts. Run behind
 TLS outside loopback. Its scoring POST implements the experimental
-`grounded-balanced-rank.v1` policy and `mindplex-serializer.v1` for compatible
+`grounded-balanced-rank.v2` policy and `mindplex-serializer.v1` for compatible
 published artifacts. A service process admits one scoring operation at a time
 and rejects additional work with HTTP 429. Artifact publication remains a
 separate internal operation.
+The legacy v1 scoring policy remains available for exact replay. The v2 policy
+uses `history-by-recency.v1` timestamps and does not infer recent affinity from
+legacy numeric-ID order or undated interactions.
 Grounded proof helpers can
 derive candidate topic/category/format, selected-view history affinity, and
 pair comparisons with source fact IDs and original STVs. History affinity is

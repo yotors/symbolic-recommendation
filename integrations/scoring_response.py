@@ -6,7 +6,8 @@ import rfc8785
 
 from .grounded_rank import score_grounded
 
-POLICY = "grounded-balanced-rank.v1"
+POLICY = "grounded-balanced-rank.v2"
+SUPPORTED_POLICIES = {"grounded-balanced-rank.v1", POLICY}
 SERIALIZER = "mindplex-serializer.v1"
 
 
@@ -76,7 +77,7 @@ def validate_response(request, response, *, descriptor):
 def score_response(request, *, descriptor, model):
     """Run a supported policy in a fresh worker and emit proof references."""
     from ..app.server import IsolatedPeTTaChainer
-    if request["scoring_policy_version"] != POLICY or request["serializer_version"] != SERIALIZER:
+    if request["scoring_policy_version"] not in SUPPORTED_POLICIES or request["serializer_version"] != SERIALIZER:
         raise ValueError("unsupported scoring policy or serializer")
     started = time.monotonic()
     engine = IsolatedPeTTaChainer()

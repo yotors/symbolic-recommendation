@@ -19,13 +19,22 @@ from ..integrations.scoring_receipts import (ScoringReceipts, run_isolated_scori
                                              ReceiptBusy, ReaderDeleted, LostLease, StoredFailure)
 from ..integrations.scoring_contract import validate_slate
 from ..integrations.grounded_rank import validate_grounded_model
-from ..integrations.scoring_response import POLICY, SERIALIZER, score_response, validate_response
+from ..integrations.scoring_response import SUPPORTED_POLICIES, SERIALIZER, score_response, validate_response
 from ..integrations.checked_query import ProofBudgetExceeded
 from ..integrations.grounded_proofs import ProofSearchExhausted
 from ..integrations.scoring_worker import WorkerFailure
 
 _USER = re.compile(r"[1-9][0-9]*\Z")
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
+_ERASURE_PREFIX = "/v1/recommendation/readers/"
+_ERASURE_SUFFIX = "/erasure"
+
+
+def _erasure_user(path):
+    if path.query or not path.path.startswith(_ERASURE_PREFIX) or not path.path.endswith(_ERASURE_SUFFIX):
+        return None
+    user = path.path[len(_ERASURE_PREFIX):-len(_ERASURE_SUFFIX)]
+    return user if _USER.fullmatch(user) and len(user) <= 19 and int(user) <= 9223372036854775807 else None
 
 
 def _object(pairs):
@@ -82,6 +91,17 @@ def handler_for(*, artifacts, receipts, owner, token):
                 return
             prefix = "/v1/recommendation/rule-libraries/"
             path = urlsplit(self.path)
+            if path.path.startswith(_ERASURE_PREFIX):
+                user = _erasure_user(path)
+                if user is None:
+                    return self.send_error_json(400, "invalid_user_id", "Invalid reader ID")
+                try:
+                    result = receipts.get_erasure(owner=owner, user_id=user)
+                except (psycopg.Error, RuntimeError):
+                    return self.send_error_json(503, "database_unavailable", "Erasure storage unavailable")
+                if result is None:
+                    return self.send_error_json(404, "erasure_not_found", "Erasure not found")
+                return self.send_json(200, result)
             if path.query or not path.path.startswith(prefix):
                 return self.send_error_json(404, "not_found", "Rule library not found")
             try:
@@ -92,7 +112,7 @@ def handler_for(*, artifacts, receipts, owner, token):
                 return self.send_error_json(503, "rule_library_unavailable", "Rule library unavailable")
             if result is None:
                 return self.send_error_json(404, "not_found", "Rule library not found")
-            if (result[0].get("scoring_policy_version") != POLICY
+            if (result[0].get("scoring_policy_version") not in SUPPORTED_POLICIES
                     or result[0].get("serializer_version") != SERIALIZER):
                 return self.send_error_json(503, "rule_library_unavailable", "Rule library is not supported by this service")
             try:
@@ -100,6 +120,28 @@ def handler_for(*, artifacts, receipts, owner, token):
             except ValueError:
                 return self.send_error_json(503, "rule_library_unavailable", "Rule library features are not supported by this service")
             self.send_json(200, result[0])
+
+        def do_PUT(self):
+            if not self.authorized():
+                return
+            user = _erasure_user(urlsplit(self.path))
+            if user is None:
+                return self.send_error_json(404, "not_found", "Endpoint not found")
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                return self.send_error_json(400, "request_validation_failed", "JSON content type required")
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if not 1 <= length <= 1024:
+                    raise ValueError("invalid request size")
+                body = json.loads(self.rfile.read(length), object_pairs_hook=_object, parse_constant=_nonfinite)
+                if body != {"contract_version": "mindplex-reader-erasure.v1"}:
+                    raise ValueError("invalid erasure request")
+                result = receipts.start_erasure(owner=owner, user_id=user)
+            except (ValueError, TypeError, UnicodeDecodeError):
+                return self.send_error_json(400, "request_validation_failed", "Invalid erasure request")
+            except (psycopg.Error, RuntimeError):
+                return self.send_error_json(503, "database_unavailable", "Erasure storage unavailable")
+            self.send_json(200 if result["state"] == "completed" else 202, result)
 
         def do_DELETE(self):
             if not self.authorized():
@@ -134,15 +176,21 @@ def handler_for(*, artifacts, receipts, owner, token):
                 if (not isinstance(request, dict) or not isinstance(request.get("rule_library"), dict)
                         or self.headers.get("Idempotency-Key") != request.get("score_run_id")):
                     raise ValueError("invalid request identity")
+                user = request.get("user_id")
+                if not isinstance(user, str) or not _USER.fullmatch(user) or len(user) > 19 or int(user) > 9223372036854775807:
+                    raise ValueError("invalid reader ID")
+                receipts.ensure_reader_active(owner=owner, user_id=user)
                 artifact = artifacts.get(owner=owner, artifact_id=request["rule_library"].get("artifact_id"))
                 if artifact is None:
                     return self.send_error_json(503, "rule_library_unavailable", "Rule library unavailable")
                 validate_slate(request, artifact[0])
+            except ReaderDeleted:
+                return self.send_error_json(410, "reader_erased", "Reader has been erased")
             except (ValueError, TypeError, UnicodeDecodeError, OverflowError):
                 return self.send_error_json(400, "request_validation_failed", "Invalid scoring request")
             except (psycopg.Error, RuntimeError):
                 return self.send_error_json(503, "rule_library_unavailable", "Rule library unavailable")
-            if request["scoring_policy_version"] != POLICY or request["serializer_version"] != SERIALIZER:
+            if request["scoring_policy_version"] not in SUPPORTED_POLICIES or request["serializer_version"] != SERIALIZER:
                 return self.send_error_json(422, "reasoning_failed", "Unsupported scoring policy or serializer")
             try:
                 validate_grounded_model(artifact[1])
@@ -166,7 +214,7 @@ def handler_for(*, artifacts, receipts, owner, token):
             except ReceiptBusy:
                 self.send_error_json(429, "operation_in_progress", "Operation is already running")
             except ReaderDeleted:
-                self.send_error_json(403, "reader_deleted", "Reader is not eligible for scoring")
+                self.send_error_json(410, "reader_erased", "Reader has been erased")
             except (ProofBudgetExceeded, ProofSearchExhausted):
                 self.send_error_json(413, "limit_exceeded", "Proof search budget exhausted")
             except TimeoutError:

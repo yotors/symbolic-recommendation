@@ -72,6 +72,8 @@ def test_publish_verified_native_model_is_immutable_and_owner_scoped(store):
             store.reserve(owner="owner", run_id="delete-me", user_id="7", request_hash="h",
                           lease_ms=5000, timeout_ms=10000)
         scoring, _ = _request()
+        scoring["user_id"] = "8"
+        scoring["user_facts"][0].update(namespace="user:8", subject="user:8")
         scoring["rule_library"] = {key: descriptor[key] for key in ("namespace", "version", "artifact_id", "sha256")}
         scoring["hydration"]["rules"]["fact_count"] = descriptor["rule_count"]
         scoring["input_hash"] = scoring_input_hash(scoring)
