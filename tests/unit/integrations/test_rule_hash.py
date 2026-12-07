@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 import rfc8785
 
-from recommendation.integrations.rule_hash import operation_hash, source_facts_hash
+from recommendation.integrations.rule_hash import operation_hash, scoring_input_hash, source_facts_hash
 
 
 VECTORS = json.loads((Path(__file__).parents[2] / "fixtures/rule-row-hash-test-vectors.json").read_text())
@@ -34,3 +34,16 @@ def test_operation_fingerprint_includes_limits_snapshot_and_array_order():
     assert operation_hash({**request, "limits": {"execution_timeout_ms": 2000}}) != original
     assert operation_hash({**request, "candidates": ["2", "1"]}) != original
     assert operation_hash(dict(reversed(list(request.items())))) == original
+
+
+def test_input_hash_normalizes_ids_but_not_other_array_order():
+    request = {"score_run_id": "r", "input_snapshot_id": "s", "limits": {"n": 1}, "input_hash": "old",
+               "candidate_post_ids": ["10", "2"], "user_facts": [{"id": "3"}, {"id": "1"}],
+               "candidate_content_facts": [{"id": "2"}], "history_content_facts": [], "order": ["a", "b"]}
+    digest = scoring_input_hash(request)
+    changed = {**request, "score_run_id": "new", "limits": {"n": 2}, "candidate_post_ids": ["2", "10"],
+               "user_facts": list(reversed(request["user_facts"]))}
+    assert scoring_input_hash(changed) == digest
+    assert scoring_input_hash({**changed, "order": ["b", "a"]}) != digest
+    with pytest.raises(ValueError, match="duplicate"):
+        scoring_input_hash({**request, "history_content_facts": [{"id": "1"}]})

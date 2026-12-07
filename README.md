@@ -36,10 +36,27 @@ The Mindplex scoring integration primitives additionally require
 `pip install -r recommendation/requirements-integration.txt`. The rule-source
 hash implements `mindplex-rule-source-hash.v1`. Scoring receipts require shared
 PostgreSQL; `ScoringReceipts.initialize()` creates the receipt table and
-`run_scoring()` reserves an admitted operation, validates its response and
-commits it before returning. HTTP authentication, admission and timeout/worker
-cleanup, artifact publication, and account deletion remain service concerns;
-these primitives do not by themselves implement the Mindplex HTTP contract.
+`run_isolated_scoring()` reserves an admitted operation, runs it in a disposable
+process, validates its response and commits it before returning. The caller
+must pass the remaining request deadline and use a serializable top-level scorer.
+`delete_reader()` removes that reader's receipts, fences existing workers and
+keeps a keyed tombstone to reject later retries. Every replica must use the same
+secret deletion key (at least 32 random bytes); losing or rotating it without
+migrating tombstones prevents the store from accepting requests. Tombstones are
+still sensitive, require controlled access and do not remove data from backups.
+HTTP scoring, admission, backend-triggered deletion, and rule promotion remain
+integration work; these primitives do not by themselves implement the Mindplex
+HTTP contract.
+
+The optional `python -m recommendation.cli.scoring_control` service exposes
+authenticated rule-library reads and reader deletion, using
+`SCORER_DATABASE_URL`, `SCORER_SERVICE_OWNER`, `SCORER_SERVICE_TOKEN` (at least
+32 bytes), and a shared random 32-byte `SCORER_DELETION_KEY_HEX`. Its delete
+route is an integration proposal, not yet an agreed Mindplex API. Run behind
+TLS outside loopback. Its scoring POST explicitly returns 501: the v1 fact and
+proof adapter is not implemented. Published artifacts currently require each
+active source row to contain the exact full named MeTTa rule statement and a
+matching truth value; backend compatibility must be confirmed before use.
 
 To run the receipt integration tests, set `RECOMMENDATION_RECEIPT_TEST_DSN` to
 an isolated PostgreSQL test database; the tests create and remove a separate

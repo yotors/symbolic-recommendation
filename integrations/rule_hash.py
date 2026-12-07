@@ -3,6 +3,7 @@
 import hashlib
 import math
 import re
+from copy import deepcopy
 
 import rfc8785
 
@@ -15,6 +16,37 @@ _FIELDS = frozenset({
 def operation_hash(request):
     """Fingerprint the complete operation; array order remains significant."""
     return "sha256:" + hashlib.sha256(rfc8785.dumps(request)).hexdigest()
+
+
+def scoring_input_hash(request):
+    """Hash normalized reasoning input, excluding operation identity and limits."""
+    if not isinstance(request, dict):
+        raise ValueError("invalid scoring request")
+    normalized = deepcopy(request)
+    for key in ("score_run_id", "input_snapshot_id", "limits", "input_hash"):
+        normalized.pop(key, None)
+    try:
+        candidates = normalized["candidate_post_ids"]
+        if not isinstance(candidates, list) or any(not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) > 9223372036854775807 for value in candidates):
+            raise ValueError("invalid candidate IDs")
+        if len(candidates) != len(set(candidates)):
+            raise ValueError("duplicate candidate IDs")
+        normalized["candidate_post_ids"] = sorted(candidates, key=int)
+        seen = set()
+        for key in ("user_facts", "candidate_content_facts", "history_content_facts"):
+            facts = normalized[key]
+            if not isinstance(facts, list):
+                raise ValueError("invalid fact array")
+            for fact in facts:
+                value = fact["id"]
+                if (not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", value)
+                        or int(value) > 9223372036854775807 or value in seen):
+                    raise ValueError("invalid or duplicate fact ID")
+                seen.add(value)
+            normalized[key] = sorted(facts, key=lambda fact: int(fact["id"]))
+    except (KeyError, TypeError) as error:
+        raise ValueError("missing or malformed scoring input") from error
+    return operation_hash(normalized)
 
 
 def source_facts_hash(rows, *, version, count):
