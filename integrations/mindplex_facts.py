@@ -74,3 +74,64 @@ def serialize_facts(*, user_id, candidate_ids, history_ids, user_facts, candidat
             assertions.append(f'(: input_fact_{fact["id"]} {body} '
                               f'(STV {fact["stvStrength"]} {fact["stvConfidence"]}))')
     return assertions
+
+
+def candidate_workspace(**inputs):
+    """Ground directly observed candidate labels using PeTTa implications.
+
+    The returned mapping identifies the input row supporting each label. It
+    contains only direct categorical observations; it does not claim that an
+    aggregate history feature or a pairwise decision has been derived.
+    """
+    statements = serialize_facts(**inputs)
+    features = {}
+    predicates = {"topic": "Topic", "category": "Subcategory", "format": "Format"}
+    for fact in inputs["candidate_facts"]:
+        if fact["linkType"] != "Inheritance":
+            continue
+        kind, _, value = fact["object"].partition(":")
+        if kind not in predicates:
+            continue
+        post_id = fact["subject"][5:]
+        case = "candidate_" + post_id
+        feature_value = value if kind == "format" else fact["object"]
+        quote = lambda value: json.dumps(value, ensure_ascii=False)
+        body = (f'(Inheritance {quote(fact["subject"])} {quote(fact["object"])})')
+        conclusion = f'({predicates[kind]} {case} {quote(feature_value)})'
+        statements.append(
+            f'(: (no_inverse project_fact_{fact["id"]}) (Implication {body} {conclusion}) '
+            '(CTV (STV 1.0 1.0) (STV 0.0 1.0)))'
+        )
+        features.setdefault(post_id, []).append({"predicate": predicates[kind],
+                                                "value": feature_value, "fact_id": fact["id"]})
+    return statements, features
+
+
+def pair_workspace(candidate_ids, statements, features):
+    """Add native comparisons only when each candidate has one unambiguous label."""
+    if (not isinstance(candidate_ids, list) or len(candidate_ids) > 50
+            or any(not _id(value) for value in candidate_ids)
+            or len(candidate_ids) != len(set(candidate_ids)) or not isinstance(statements, list)
+            or not isinstance(features, dict)):
+        raise ValueError("invalid pair workspace input")
+    result = list(statements)
+    for left in candidate_ids:
+        for right in candidate_ids:
+            if left == right:
+                continue
+            pair = f"pair_{left}_{right}"
+            for predicate in ("Topic", "Subcategory"):
+                values = [{item["value"] for item in features.get(post, [])
+                           if item["predicate"] == predicate} for post in (left, right)]
+                if any(len(value) != 1 for value in values):
+                    continue
+                left_value, right_value = (json.dumps(next(iter(value)), ensure_ascii=False) for value in values)
+                comparison = "Pair_Same_Topic" if predicate == "Topic" else "Pair_Same_Subcategory"
+                result.append(
+                    f'(: (no_inverse compare_{predicate}_{left}_{right}) '
+                    f'(Implication (And ({predicate} candidate_{left} {left_value}) '
+                    f'({predicate} candidate_{right} {right_value})) '
+                    f'({comparison} {pair} (if (== {left_value} {right_value}) "same" "different"))) '
+                    '(CTV (STV 1.0 1.0) (STV 0.0 1.0)))'
+                )
+    return result

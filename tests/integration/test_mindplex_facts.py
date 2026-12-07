@@ -3,7 +3,7 @@ import copy
 import pytest
 
 from recommendation.app.server import IsolatedPeTTaChainer, proof_tv
-from recommendation.integrations.mindplex_facts import serialize_facts
+from recommendation.integrations.mindplex_facts import candidate_workspace, serialize_facts
 
 
 def _fact(identifier, namespace, link, subject, predicate, obj, strength, confidence):
@@ -60,3 +60,21 @@ def test_fact_text_is_data_not_executable_source():
     assertion = serialize_facts(**data)[1]
     assert '\\"' in assertion
     assert '"format:news\\") (unexpected \\"atom"' in assertion
+
+
+def test_candidate_topic_is_proven_from_original_uncertain_fact():
+    data = _inputs()
+    data["candidate_facts"][0]["stvStrength"] = 0.7
+    data["candidate_facts"][0]["stvConfidence"] = 0.6
+    statements, features = candidate_workspace(**data)
+    assert features["1"] == [{"predicate": "Topic", "value": "topic:3", "fact_id": "2"}]
+    engine = IsolatedPeTTaChainer()
+    try:
+        engine.replace(statements)
+        proofs = engine.query_many(['(: $proof (Topic candidate_1 "topic:3") $tv)'],
+                                   steps=100, timeout_sec=10)[0]
+        assert proofs and "input_fact_2" in proofs[0]
+        strength, confidence = proof_tv(proofs[0])
+        assert 0 < strength < 1 and 0 < confidence < 1
+    finally:
+        engine.close()
