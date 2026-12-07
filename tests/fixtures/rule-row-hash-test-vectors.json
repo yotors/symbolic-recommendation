@@ -1,0 +1,639 @@
+{
+  "specification": "mindplex-rule-source-hash.v1",
+  "status": "proposed clarification of existing scoring client",
+  "valid_vectors": [
+    {
+      "name": "single-rule",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 235,
+      "source_facts_hash": "sha256:7ae76c4f93d599c0c41bfff582c6205c851a4d2ffec6f0ee72a843f9ed8bc7b2"
+    },
+    {
+      "name": "numeric-row-order",
+      "rows": [
+        {
+          "id": "10",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:10",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        },
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 2,
+      "normalized_ids": [
+        "2",
+        "10"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:2\"},{\"id\":\"10\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:10\"}]",
+      "utf8_byte_length": 471,
+      "source_facts_hash": "sha256:04698498e1a932baa69608b8de9b2d1bb7ee19fbc8d54402d2d9c1c967118ade"
+    },
+    {
+      "name": "permuted-numeric-row-order",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        },
+        {
+          "id": "10",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:10",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 2,
+      "normalized_ids": [
+        "2",
+        "10"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:2\"},{\"id\":\"10\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:10\"}]",
+      "utf8_byte_length": 471,
+      "source_facts_hash": "sha256:04698498e1a932baa69608b8de9b2d1bb7ee19fbc8d54402d2d9c1c967118ade"
+    },
+    {
+      "name": "unicode-and-escaping",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:é",
+          "predicate": null,
+          "object": "(Implication \"café\" \"a\\b\")",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "miner/é@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication \\\"café\\\" \\\"a\\\\b\\\")\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"miner/é@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:é\"}]",
+      "utf8_byte_length": 245,
+      "source_facts_hash": "sha256:27a04966edb745ebf25888008307337e64b91ec1416d30d4b2537ff93346f41a"
+    },
+    {
+      "name": "decomposed-unicode",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:é",
+          "predicate": null,
+          "object": "(Implication \"café\" \"a\\b\")",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "miner/é@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication \\\"café\\\" \\\"a\\\\b\\\")\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"miner/é@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:é\"}]",
+      "utf8_byte_length": 246,
+      "source_facts_hash": "sha256:00813564e62b2806d749d9ee305d28484f85b8a88c89844375f0a0efa743bd9f"
+    },
+    {
+      "name": "numeric-formatting",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 1e-7,
+          "stvConfidence": 0,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "raw_json": "[{\"id\":\"2\",\"namespace\":\"rules:global\",\"linkType\":\"Implication\",\"subject\":\"rule:2\",\"predicate\":null,\"object\":\"(Implication a b)\",\"ruleStatus\":\"active\",\"ruleVersion\":3,\"stvStrength\":1e-7,\"stvConfidence\":-0,\"source\":\"mindplex-miner@v1\"}]",
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0,\"stvStrength\":1e-7,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 233,
+      "source_facts_hash": "sha256:80a9ae6c37a06ccd1a0eaab5a3b9fd37a1bdc93294844f1ab94fb45b9ecebdd7"
+    },
+    {
+      "name": "version-change",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 4,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 4,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":4,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 235,
+      "source_facts_hash": "sha256:9e7473d5e6ebd1f6fd03a6b3808388a67131b942db0197ce912aff3664ec3b53"
+    },
+    {
+      "name": "source-change",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v2"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v2\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 235,
+      "source_facts_hash": "sha256:4e3d0abf115d592e4a537850719cfb604e2034e2fb3cfcd718da06219505ca7a"
+    },
+    {
+      "name": "reordered-object-properties",
+      "rows": [
+        {
+          "source": "mindplex-miner@v1",
+          "stvConfidence": 0.5,
+          "stvStrength": 0.75,
+          "ruleVersion": 3,
+          "ruleStatus": "active",
+          "object": "(Implication a b)",
+          "predicate": null,
+          "subject": "rule:2",
+          "linkType": "Implication",
+          "namespace": "rules:global",
+          "id": "2"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 235,
+      "source_facts_hash": "sha256:7ae76c4f93d599c0c41bfff582c6205c851a4d2ffec6f0ee72a843f9ed8bc7b2"
+    },
+    {
+      "name": "changed-strength",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.875,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.875,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 236,
+      "source_facts_hash": "sha256:8a87593b830343bb0569bc96913573f6ba3cc48128f47294897d840aafd0fba7"
+    },
+    {
+      "name": "changed-rule-text",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a c)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a c)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 235,
+      "source_facts_hash": "sha256:063a647cd96948c2034b1896c22fd68988a4a88d0bcaa6d221da3366dc728229"
+    },
+    {
+      "name": "changed-fact-id",
+      "rows": [
+        {
+          "id": "3",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "3"
+      ],
+      "canonical_json": "[{\"id\":\"3\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.5,\"stvStrength\":0.75,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 235,
+      "source_facts_hash": "sha256:909de847d46e208fa4e15126984ff8f44b0c654c6ba7c2458b5ee15e0d1780fe"
+    },
+    {
+      "name": "postgres-real-values",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.9,
+          "stvConfidence": 0.3,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "normalized_ids": [
+        "2"
+      ],
+      "canonical_json": "[{\"id\":\"2\",\"linkType\":\"Implication\",\"namespace\":\"rules:global\",\"object\":\"(Implication a b)\",\"predicate\":null,\"ruleStatus\":\"active\",\"ruleVersion\":3,\"source\":\"mindplex-miner@v1\",\"stvConfidence\":0.3,\"stvStrength\":0.9,\"subject\":\"rule:2\"}]",
+      "utf8_byte_length": 234,
+      "source_facts_hash": "sha256:41e5a417fb78237cf14e9bd94ec70037d7529a48522eb977852e25f91a23e4a8"
+    }
+  ],
+  "invalid_vectors": [
+    {
+      "name": "missing-required-null",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "reason": "predicate must be present with JSON null",
+      "library_version": 3,
+      "rule_count": 1
+    },
+    {
+      "name": "duplicate-id",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        },
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "reason": "fact IDs must be unique",
+      "library_version": 3,
+      "rule_count": 2
+    },
+    {
+      "name": "mixed-version",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        },
+        {
+          "id": "10",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:10",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 4,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "reason": "rows must share the declared library version",
+      "library_version": 3,
+      "rule_count": 2
+    },
+    {
+      "name": "candidate-status",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "candidate",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "reason": "digest input must use the active representation",
+      "library_version": 3,
+      "rule_count": 1
+    },
+    {
+      "name": "foreign-namespace",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:user:42",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "reason": "this digest covers global rules only",
+      "library_version": 3,
+      "rule_count": 1
+    },
+    {
+      "name": "numeric-id",
+      "rows": [
+        {
+          "id": 2,
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "reason": "projected id must be a decimal string",
+      "library_version": 3,
+      "rule_count": 1
+    },
+    {
+      "name": "leading-zero-id",
+      "rows": [
+        {
+          "id": "02",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:02",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "reason": "ID strings must use canonical positive decimal notation",
+      "library_version": 3,
+      "rule_count": 1
+    },
+    {
+      "name": "validity-timestamp-in-projection",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1",
+          "validFrom": "2026-12-03T00:00:00Z"
+        }
+      ],
+      "reason": "validity timestamps must be excluded before canonicalization",
+      "library_version": 3,
+      "rule_count": 1
+    },
+    {
+      "name": "wrong-null",
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": "",
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "reason": "Implication predicate must be JSON null",
+      "library_version": 3,
+      "rule_count": 1
+    },
+    {
+      "name": "empty-library",
+      "rows": [],
+      "reason": "scoring descriptor requires at least one published rule",
+      "library_version": 3,
+      "rule_count": 1
+    },
+    {
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": "0.75",
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 1,
+      "name": "numeric-string-stv",
+      "reason": "STVs must be JSON numbers, not numeric strings"
+    },
+    {
+      "rows": [
+        {
+          "id": "2",
+          "namespace": "rules:global",
+          "linkType": "Implication",
+          "subject": "rule:2",
+          "predicate": null,
+          "object": "(Implication a b)",
+          "ruleStatus": "active",
+          "ruleVersion": 3,
+          "stvStrength": 0.75,
+          "stvConfidence": 0.5,
+          "source": "mindplex-miner@v1"
+        }
+      ],
+      "library_version": 3,
+      "rule_count": 2,
+      "name": "rule-count-mismatch",
+      "reason": "projected row count must equal declared rule_count"
+    }
+  ]
+}
