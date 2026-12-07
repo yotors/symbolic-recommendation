@@ -5,8 +5,12 @@ account deletion, and HTTP error mapping remain the service's responsibility.
 """
 
 from copy import deepcopy
+from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
+import hmac
 import json
+import time
 from uuid import uuid4
 
 import psycopg
@@ -28,6 +32,10 @@ class LostLease(Exception):
     pass
 
 
+class ReaderDeleted(Exception):
+    pass
+
+
 class StoredFailure(Exception):
     def __init__(self, failure):
         self.failure = failure
@@ -44,11 +52,39 @@ class Reservation:
 class ScoringReceipts:
     """Each method commits its own short transaction; never hold one during inference."""
 
-    def __init__(self, dsn):
+    def __init__(self, dsn, *, deletion_key):
+        if not isinstance(deletion_key, bytes) or len(deletion_key) < 32:
+            raise ValueError("deletion key must be at least 32 bytes and shared by all replicas")
         self.dsn = dsn
+        self.deletion_key = deletion_key
+
+    def _reader_key(self, owner, user_id):
+        return hmac.new(self.deletion_key, rfc8785.dumps([owner, user_id]), hashlib.sha256).hexdigest()
+
+    @contextmanager
+    def _connection(self):
+        with psycopg.connect(self.dsn, connect_timeout=2) as db:
+            db.execute("SET LOCAL statement_timeout = '2000ms'")
+            db.execute("SET LOCAL lock_timeout = '1000ms'")
+            yield db
+
+    def _check_key(self, db):
+        row = db.execute("SELECT key_check FROM scoring_receipt_config WHERE singleton = true").fetchone()
+        expected = hmac.new(self.deletion_key, b"scoring-receipts-key-v1", hashlib.sha256).hexdigest()
+        if row is None or not hmac.compare_digest(row[0], expected):
+            raise RuntimeError("scoring receipt deletion key does not match shared store")
 
     def initialize(self):
-        with psycopg.connect(self.dsn) as db:
+        with self._connection() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS scoring_receipt_config (
+                    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+                    key_check text NOT NULL
+                )
+            """)
+            check = hmac.new(self.deletion_key, b"scoring-receipts-key-v1", hashlib.sha256).hexdigest()
+            db.execute("INSERT INTO scoring_receipt_config (singleton, key_check) VALUES (true, %s) ON CONFLICT DO NOTHING", (check,))
+            self._check_key(db)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS scoring_receipts (
                     owner_id text NOT NULL,
@@ -65,6 +101,12 @@ class ScoringReceipts:
                     PRIMARY KEY (owner_id, run_id)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS scoring_deleted_readers (
+                    reader_key text PRIMARY KEY,
+                    deleted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+                )
+            """)
 
     def reserve(self, *, owner, run_id, user_id, request_hash, lease_ms, timeout_ms):
         if (any(not isinstance(x, str) or not x for x in (owner, run_id, user_id, request_hash))
@@ -72,7 +114,16 @@ class ScoringReceipts:
                 or type(timeout_ms) is not int or not 1 <= timeout_ms <= 15000):
             raise ValueError("invalid receipt identity or timing")
         attempt = uuid4()
-        with psycopg.connect(self.dsn) as db:
+        deadline_monotonic = time.monotonic() + timeout_ms / 1000
+        with self._connection() as db:
+            self._check_key(db)
+            reader_key = self._reader_key(owner, user_id)
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (reader_key,))
+            if db.execute("SELECT 1 FROM scoring_deleted_readers WHERE reader_key = %s", (reader_key,)).fetchone():
+                raise ReaderDeleted("reader has been deleted")
+            budget = int((deadline_monotonic - time.monotonic()) * 1000)
+            if budget < 1:
+                raise TimeoutError("scoring deadline expired during reservation")
             inserted = db.execute("""
                 INSERT INTO scoring_receipts
                     (owner_id, run_id, user_id, request_hash, state, attempt,
@@ -82,7 +133,7 @@ class ScoringReceipts:
                     clock_timestamp() + %s * interval '1 millisecond',
                     clock_timestamp() + interval '24 hours')
                 ON CONFLICT (owner_id, run_id) DO NOTHING RETURNING attempt
-            """, (owner, run_id, user_id, request_hash, attempt, lease_ms, timeout_ms)).fetchone()
+            """, (owner, run_id, user_id, request_hash, attempt, lease_ms, budget)).fetchone()
             if inserted:
                 return Reservation(attempt=str(attempt))
             row = db.execute("""
@@ -101,6 +152,9 @@ class ScoringReceipts:
             now = db.execute("SELECT clock_timestamp()").fetchone()[0]
             if state == "running" and lease_until > now and deadline > now:
                 raise ReceiptBusy("operation is running")
+            budget = int((deadline_monotonic - time.monotonic()) * 1000)
+            if budget < 1:
+                raise TimeoutError("scoring deadline expired during reservation")
             db.execute("""
                 UPDATE scoring_receipts SET state = 'running', attempt = %s,
                     lease_until = clock_timestamp() + %s * interval '1 millisecond',
@@ -108,13 +162,14 @@ class ScoringReceipts:
                     expires_at = clock_timestamp() + interval '24 hours',
                     response = NULL, failure = NULL
                 WHERE owner_id = %s AND run_id = %s
-            """, (attempt, lease_ms, timeout_ms, owner, run_id))
+            """, (attempt, lease_ms, budget, owner, run_id))
         return Reservation(attempt=str(attempt))
 
     def renew(self, *, owner, run_id, attempt, lease_ms):
         if type(lease_ms) is not int or lease_ms < 1:
             raise ValueError("lease must be positive")
-        with psycopg.connect(self.dsn) as db:
+        with self._connection() as db:
+            self._check_key(db)
             changed = db.execute("""
                 UPDATE scoring_receipts SET lease_until = LEAST(deadline,
                     clock_timestamp() + %s * interval '1 millisecond')
@@ -125,6 +180,18 @@ class ScoringReceipts:
         if not changed:
             raise LostLease("receipt ownership expired or changed")
 
+    def ensure_owned(self, *, owner, run_id, attempt):
+        """Fail closed when a worker is expired, reclaimed, or deleted."""
+        with self._connection() as db:
+            self._check_key(db)
+            row = db.execute("""
+                SELECT 1 FROM scoring_receipts
+                WHERE owner_id = %s AND run_id = %s AND attempt = %s AND state = 'running'
+                    AND lease_until > clock_timestamp() AND deadline > clock_timestamp()
+            """, (owner, run_id, attempt)).fetchone()
+        if not row:
+            raise LostLease("receipt ownership expired or changed")
+
     def finish(self, *, owner, run_id, attempt, response=None, failure=None, retryable=False):
         if (response is None) == (failure is None):
             raise ValueError("supply exactly one of response or failure")
@@ -133,7 +200,8 @@ class ScoringReceipts:
         if failure is not None and not isinstance(failure, dict):
             raise ValueError("failure must be an object")
         state = "completed" if response is not None else "retryable" if retryable else "terminal"
-        with psycopg.connect(self.dsn) as db:
+        with self._connection() as db:
+            self._check_key(db)
             changed = db.execute("""
                 UPDATE scoring_receipts SET state = %s, response = %s, failure = %s,
                     expires_at = clock_timestamp() + interval '24 hours'
@@ -147,41 +215,97 @@ class ScoringReceipts:
 
     def prune(self):
         """Remove expired settled operations; never delete a running attempt."""
-        with psycopg.connect(self.dsn) as db:
+        with self._connection() as db:
+            self._check_key(db)
             return db.execute("""
                 DELETE FROM scoring_receipts
                 WHERE state != 'running' AND expires_at <= clock_timestamp()
             """).rowcount
 
+    def delete_reader(self, *, owner, user_id):
+        """Fence future admission and remove this reader's persisted receipts."""
+        if any(not isinstance(x, str) or not x for x in (owner, user_id)):
+            raise ValueError("invalid owner or reader")
+        reader_key = self._reader_key(owner, user_id)
+        with self._connection() as db:
+            self._check_key(db)
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (reader_key,))
+            db.execute("INSERT INTO scoring_deleted_readers (reader_key) VALUES (%s) ON CONFLICT DO NOTHING", (reader_key,))
+            return db.execute("DELETE FROM scoring_receipts WHERE owner_id = %s AND user_id = %s", (owner, user_id)).rowcount
 
-def run_scoring(receipts, *, owner, request, score, validate, lease_ms, remaining_ms):
+
+def run_scoring(receipts, *, owner, request, score, validate, lease_ms, remaining_ms,
+                _score_with_claim=False):
     """Execute one admitted request, persisting only a complete validated response.
 
     ``remaining_ms`` must exclude time already spent in admission. The caller
     owns native worker cancellation and quarantine when the deadline expires.
     """
-    if not isinstance(request, dict):
-        raise ValueError("request must be an object")
+    if (not isinstance(request, dict) or type(remaining_ms) is not int
+            or not 1 <= remaining_ms <= 15000):
+        raise ValueError("invalid request or remaining deadline")
+    deadline = time.monotonic() + remaining_ms / 1000
     request = deepcopy(request)
     run_id, user_id = request.get("score_run_id"), request.get("user_id")
     digest = operation_hash(request)
+    budget = int((deadline - time.monotonic()) * 1000)
+    if budget < 1:
+        raise TimeoutError("scoring deadline expired before reservation")
     claim = receipts.reserve(owner=owner, run_id=run_id, user_id=user_id,
                              request_hash=digest, lease_ms=lease_ms,
-                             timeout_ms=remaining_ms)
+                             timeout_ms=budget)
     if claim.response is not None:
         return claim.response
     if claim.failure is not None:
         raise StoredFailure(claim.failure)
     try:
-        response = json.loads(rfc8785.dumps(score(request)))
+        result = score(request, claim.attempt) if _score_with_claim else score(request)
+        response = json.loads(rfc8785.dumps(result))
         if operation_hash(request) != digest:
             raise ValueError("scorer modified the request")
         validate(request, response)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("scoring deadline expired before publication")
     except Exception as error:
         retryable = isinstance(error, TimeoutError)
-        receipts.finish(owner=owner, run_id=run_id, attempt=claim.attempt,
-                        failure={"code": "reasoning_timeout" if retryable else "reasoning_failed"},
-                        retryable=retryable)
+        try:
+            receipts.finish(owner=owner, run_id=run_id, attempt=claim.attempt,
+                            failure={"code": "reasoning_timeout" if retryable else "reasoning_failed"},
+                            retryable=retryable)
+        except LostLease:
+            # Expired or reclaimed attempts cannot record even their failure.
+            pass
         raise
     receipts.finish(owner=owner, run_id=run_id, attempt=claim.attempt, response=response)
     return response
+
+
+def run_isolated_scoring(receipts, *, owner, request, score, validate, lease_ms, remaining_ms):
+    """Score in a disposable process; never publish a timed-out worker result."""
+    from .scoring_worker import run_isolated
+
+    deadline = time.monotonic() + remaining_ms / 1000
+
+    def ensure_active(data, attempt):
+        try:
+            receipts.ensure_owned(owner=owner, run_id=data["score_run_id"], attempt=attempt)
+        except LostLease:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("scoring deadline expired") from None
+            raise
+
+    def isolated(data, attempt):
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            raise TimeoutError("scoring deadline expired before worker start")
+        return run_isolated(score, data, timeout_ms=remaining,
+                            ensure_active=lambda: ensure_active(data, attempt))
+
+    try:
+        return run_scoring(receipts, owner=owner, request=request, score=isolated,
+                           validate=validate, lease_ms=lease_ms, remaining_ms=remaining_ms,
+                           _score_with_claim=True)
+    except LostLease:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("scoring deadline expired") from None
+        raise

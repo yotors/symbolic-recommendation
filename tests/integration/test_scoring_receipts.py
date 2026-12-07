@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
@@ -10,10 +11,31 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 import pytest
 
+from recommendation.integrations.rule_hash import operation_hash
 from recommendation.integrations.scoring_receipts import (
-    LostLease, ReceiptBusy, ReceiptConflict, ScoringReceipts, StoredFailure, run_scoring,
+    LostLease, ReaderDeleted, ReceiptBusy, ReceiptConflict, ScoringReceipts, StoredFailure,
+    run_isolated_scoring, run_scoring,
 )
 
+KEY = b"test-deletion-key-not-for-production"
+
+
+def score_real_isolated(request):
+    from recommendation.integrations.mindplex import MindplexScorer
+    scorer = MindplexScorer(request["model"])
+    try:
+        return scorer.score(request["hydration"])
+    finally:
+        scorer.close()
+
+
+def score_hangs(_request):
+    time.sleep(60)
+
+
+def score_hangs_mark(request):
+    Path(request["marker"]).write_text("started")
+    time.sleep(60)
 
 @pytest.fixture
 def store():
@@ -24,7 +46,7 @@ def store():
     with psycopg.connect(dsn, autocommit=True) as db:
         db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
     isolated = make_conninfo(dsn, options=f"-c search_path={schema}")
-    receipts = ScoringReceipts(isolated)
+    receipts = ScoringReceipts(isolated, deletion_key=KEY)
     receipts.initialize()
     try:
         yield receipts
@@ -58,11 +80,11 @@ def test_concurrent_duplicates_conflicts_and_durable_replay(store):
     with pytest.raises(ReceiptConflict):
         reserve(store, digest="changed")
     store.finish(owner="owner", run_id="run-1", attempt=winners[0].attempt, response={"scores": [1, 2]})
-    assert reserve(ScoringReceipts(store.dsn)).response == {"scores": [1, 2]}
+    assert reserve(ScoringReceipts(store.dsn, deletion_key=KEY)).response == {"scores": [1, 2]}
     child = subprocess.run([sys.executable, "-c", """
 import os
 from recommendation.integrations.scoring_receipts import ScoringReceipts
-receipt = ScoringReceipts(os.environ['RECEIPT_CHILD_DSN']).reserve(
+receipt = ScoringReceipts(os.environ['RECEIPT_CHILD_DSN'], deletion_key=b'test-deletion-key-not-for-production').reserve(
     owner='owner', run_id='run-1', user_id='reader', request_hash='hash-1',
     lease_ms=5000, timeout_ms=10000)
 assert receipt.response == {'scores': [1, 2]}
@@ -104,7 +126,7 @@ def test_expired_lease_cannot_be_renewed(store):
 
 
 def test_store_outage_fails_before_reservation():
-    unavailable = ScoringReceipts("postgresql://unused:unused@127.0.0.1:1/unused?connect_timeout=1")
+    unavailable = ScoringReceipts("postgresql://unused:unused@127.0.0.1:1/unused?connect_timeout=1", deletion_key=KEY)
     with pytest.raises(psycopg.OperationalError):
         reserve(unavailable)
 
@@ -124,7 +146,7 @@ def test_scoring_replays_without_inference_and_rejects_incomplete_response(store
     arguments = dict(owner="owner", request=request, score=score, validate=validate,
                      lease_ms=5000, remaining_ms=10000)
     assert run_scoring(store, **arguments) == {"results": ["1", "2"]}
-    assert run_scoring(ScoringReceipts(store.dsn), **arguments) == {"results": ["1", "2"]}
+    assert run_scoring(ScoringReceipts(store.dsn, deletion_key=KEY), **arguments) == {"results": ["1", "2"]}
     assert len(calls) == 1
     with pytest.raises(ReceiptConflict):
         run_scoring(store, **{**arguments, "request": {**request, "candidates": ["2", "1"]}})
@@ -184,10 +206,61 @@ def test_real_petta_scoring_replays_durable_response(store):
         options = dict(owner="owner", request=request, score=score, validate=validate,
                        lease_ms=15000, remaining_ms=15000)
         result = run_scoring(store, **options)
-        assert run_scoring(ScoringReceipts(store.dsn), **options) == result
+        assert run_scoring(ScoringReceipts(store.dsn, deletion_key=KEY), **options) == result
         assert len(calls) == 1
     finally:
         scorer.close()
+
+
+def test_isolated_real_petta_scoring_and_replay(store):
+    import json
+    from recommendation.app.server import Lab, fixture as lab_fixture
+    from recommendation.tests.unit.integrations.test_mindplex import fixture as hydration_fixture
+
+    source = Lab(data=lab_fixture())
+    try:
+        model = json.loads(json.dumps(source.serving_model()))
+    finally:
+        source.close()
+    request = {"score_run_id": "isolated-petta", "user_id": "7",
+               "hydration": hydration_fixture(), "model": model}
+
+    def validate(_data, response):
+        ids = {row["article"]["id"] for row in response["recommendations"]}
+        if ids != {"post:10", "post:20"}:
+            raise ValueError("incomplete slate")
+
+    options = dict(owner="owner", request=request, score=score_real_isolated,
+                   validate=validate, lease_ms=15000, remaining_ms=15000)
+    first = run_isolated_scoring(store, **options)
+    second = run_isolated_scoring(store, **options)
+    assert first == second
+
+
+def test_isolated_timeout_can_be_retried(store):
+    request = {"score_run_id": "timed", "user_id": "7"}
+    with pytest.raises(TimeoutError):
+        run_isolated_scoring(store, owner="owner", request=request, score=score_hangs,
+                             validate=lambda *_: None, lease_ms=500, remaining_ms=500)
+    claim = store.reserve(owner="owner", run_id="timed", user_id="7",
+                          request_hash=operation_hash(request), lease_ms=5000, timeout_ms=10000)
+    assert claim.attempt
+
+
+def test_delete_cancels_an_active_isolated_worker(store, tmp_path):
+    marker = tmp_path / "started"
+    request = {"score_run_id": "active", "user_id": "7", "marker": str(marker)}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(run_isolated_scoring, store, owner="owner", request=request,
+                           score=score_hangs_mark, validate=lambda *_: None,
+                           lease_ms=15000, remaining_ms=15000)
+        until = time.monotonic() + 8
+        while not marker.exists() and time.monotonic() < until:
+            time.sleep(0.05)
+        assert marker.exists(), "isolated worker did not start"
+        assert store.delete_reader(owner="owner", user_id="7") == 1
+        with pytest.raises(LostLease):
+            task.result(timeout=5)
 
 
 def test_recreated_receipt_does_not_reuse_attempt_and_prune_preserves_running(store):
@@ -203,3 +276,47 @@ def test_recreated_receipt_does_not_reuse_attempt_and_prune_preserves_running(st
     store.finish(owner="owner", run_id="run-1", attempt=second.attempt, response={})
     expire(store, "expires_at")
     assert store.prune() == 1
+
+
+def test_delete_fences_inflight_and_prevents_replay_or_late_retry(store):
+    first = reserve(store)
+    assert store.delete_reader(owner="owner", user_id="reader") == 1
+    with pytest.raises(LostLease):
+        store.finish(owner="owner", run_id="run-1", attempt=first.attempt, response={"late": True})
+    for run in ("run-1", "new-run"):
+        with pytest.raises(ReaderDeleted):
+            reserve(ScoringReceipts(store.dsn, deletion_key=KEY), run=run)
+    assert store.delete_reader(owner="owner", user_id="reader") == 0
+    assert store.reserve(owner="other-owner", run_id="run-1", user_id="reader",
+                         request_hash="hash", lease_ms=5000, timeout_ms=10000).attempt
+    with psycopg.connect(store.dsn) as db:
+        rows = db.execute("SELECT reader_key FROM scoring_deleted_readers").fetchall()
+    assert len(rows) == 1 and "reader" not in rows[0][0]
+
+
+def test_replica_with_different_deletion_key_cannot_admit_work(store):
+    other = ScoringReceipts(store.dsn, deletion_key=b"different-deletion-key-for-testing!!")
+    with pytest.raises(RuntimeError, match="deletion key does not match"):
+        reserve(other)
+    with pytest.raises(RuntimeError, match="deletion key does not match"):
+        other.initialize()
+
+
+def test_delete_and_admission_race_is_fenced(store):
+    def admit(index):
+        try:
+            return reserve(store, run=f"race-{index}")
+        except ReaderDeleted:
+            return None
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        pending = [pool.submit(admit, index) for index in range(20)]
+        deleted = pool.submit(store.delete_reader, owner="owner", user_id="reader")
+        claims = [future.result() for future in pending]
+        deleted.result()
+    for index, claim in enumerate(claims):
+        if claim is not None:
+            with pytest.raises(LostLease):
+                store.finish(owner="owner", run_id=f"race-{index}", attempt=claim.attempt, response={})
+    with pytest.raises(ReaderDeleted):
+        reserve(store, run="late")
