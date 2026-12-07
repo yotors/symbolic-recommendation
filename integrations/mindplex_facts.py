@@ -108,10 +108,11 @@ def candidate_workspace(**inputs):
 
 
 def history_workspace(*, statements, features, user_id, candidate_ids, history_ids,
-                      user_facts, history_facts, needed_features=None):
+                      user_facts, history_facts, needed_features=None, recent_history_ids=None):
     """Derive affinity from a complete, unambiguous selected view history.
 
-    History IDs are newest first. A partial or mixed-action history is not a
+    For recency inputs, recent_history_ids contains timestamped selections in
+    newest-first order. None preserves the original legacy policy. A partial or mixed-action history is not a
     complete view history, so no aggregate is asserted in that case. The
     snapshot selection is bounded; these features describe that selection,
     not the reader's entire lifetime history.
@@ -145,9 +146,12 @@ def history_workspace(*, statements, features, user_id, candidate_ids, history_i
             f'(Evaluation "viewed" {quote("user:" + user_id)} {quote("post:" + post)})',
             f'(Inheritance {quote("post:" + post)} {quote(topics[post][0]["object"])})')]
 
+    recent = history_ids[:5] if recent_history_ids is None else recent_history_ids
+    if not isinstance(recent, list) or len(recent) > 5 or not set(recent) <= set(history_ids):
+        raise ValueError("invalid recent history selection")
     windows = [(name, window, selected) for name, window, selected in
-               (("Long_Affinity", "long", history_ids), ("Recent_Affinity", "recent", history_ids[:5]))
-               if name.lower() in needed or "pair_" + name.lower() in needed]
+               (("Long_Affinity", "long", history_ids), ("Recent_Affinity", "recent", recent))
+               if selected and (name.lower() in needed or "pair_" + name.lower() in needed)]
     for _, window, selected in windows:
         append(f'(: (no_inverse selected_history_{window}) '
                f'(Implication (And {" ".join(history_premises(selected))}) (Viewed_History history_{window})) '

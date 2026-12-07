@@ -8,7 +8,7 @@ from recommendation.integrations.grounded_proofs import _proof_fact_ids, pair_pr
 from recommendation.integrations.grounded_rank import score_grounded
 from recommendation.integrations.mindplex_facts import pair_workspace
 from recommendation.integrations.scoring_contract import validate_slate
-from recommendation.tests.integration.test_mindplex_facts import _inputs
+from recommendation.tests.integration.test_mindplex_facts import _fact, _inputs
 
 
 def _read(count):
@@ -19,6 +19,108 @@ def _read(count):
 def test_quoted_label_cannot_forge_a_proof_fact_reference():
     proof = '(: (by input_fact_2 rule) (Format candidate_1 "input_fact_99 \\\"input_fact_88\\\"") (STV 1 1))'
     assert _proof_fact_ids(proof) == ["2"]
+
+
+def test_recency_history_validates_timestamps_and_preserves_hash():
+    request, descriptor = _request()
+    request["input_policy_version"] = "history-by-recency.v1"
+    history = request["hydration"]["history_content"]
+    history["selected_post_ids"] = ["9", "10", "11"]
+    history["post_interactions"] = [
+        {"post_id": "9", "last_interaction_at": "2026-12-06T09:00:00Z"},
+        {"post_id": "10", "last_interaction_at": "2026-12-06T09:00:00Z"},
+        {"post_id": "11", "last_interaction_at": None},
+    ]
+    request["input_hash"] = scoring_input_hash(request)
+    validate_slate(request, descriptor)
+    changed = copy.deepcopy(request)
+    changed["hydration"]["history_content"]["post_interactions"][0]["last_interaction_at"] = "2026-12-05T00:00:00Z"
+    with pytest.raises(ValueError, match="hash"):
+        validate_slate(changed, descriptor)
+    changed["input_hash"] = scoring_input_hash(changed)
+    with pytest.raises(ValueError, match="recency order"):
+        validate_slate(changed, descriptor)
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda h: h["post_interactions"].reverse(),
+    lambda h: h["post_interactions"].append(h["post_interactions"][0]),
+    lambda h: h["post_interactions"][0].update(last_interaction_at="bad"),
+    lambda h: h["selected_post_ids"].reverse(),
+    lambda h: h["post_interactions"][0].update(post_id="1"),
+])
+def test_bad_recency_selection_is_rejected(mutation):
+    request, descriptor = _request()
+    request["input_policy_version"] = "history-by-recency.v1"
+    history = request["hydration"]["history_content"]
+    history["selected_post_ids"] = ["9", "10"]
+    history["post_interactions"] = [{"post_id": "9", "last_interaction_at": "2026-12-06T09:00:00Z"},
+                                    {"post_id": "10", "last_interaction_at": None}]
+    mutation(history)
+    request["input_hash"] = scoring_input_hash(request)
+    with pytest.raises(ValueError):
+        validate_slate(request, descriptor)
+
+
+def test_recency_selection_cap_and_legacy_replay():
+    request, descriptor = _request()
+    original_hash = request["input_hash"]
+    validate_slate(request, descriptor)
+    assert request["input_hash"] == original_hash
+    request["input_policy_version"] = "history-by-recency.v1"
+    history = request["hydration"]["history_content"]
+    posts = [str(post) for post in range(100, 151)]
+    history.update(selected_post_ids=posts[:50], omitted_post_ids=posts[50:], selection_limited=True,
+                   post_interactions=[{"post_id": post, "last_interaction_at": None} for post in posts])
+    request["input_hash"] = scoring_input_hash(request)
+    validate_slate(request, descriptor)
+    history["omitted_post_ids"] = []
+    request["input_hash"] = scoring_input_hash(request)
+    with pytest.raises(ValueError, match="history selection"):
+        validate_slate(request, descriptor)
+
+
+def test_v2_does_not_treat_legacy_numeric_order_as_recency():
+    request, descriptor = _request()
+    request["hydration"]["history_content"].update(selected_post_ids=["8"])
+    request["history_content_facts"] = [_fact("10", "content", "Inheritance", "post:8", None, "topic:3", 1, 1)]
+    request["hydration"]["history_content"].update(fact_count=1, selected_fact_count=1)
+    request["user_facts"] = [_fact("11", "user:7", "Evaluation", "user:7", "viewed", "post:8", 1, 1)]
+    request["scoring_policy_version"] = descriptor["scoring_policy_version"] = "grounded-balanced-rank.v2"
+    request["input_hash"] = scoring_input_hash(request)
+    statements, _ = validate_slate(request, descriptor, needed_features={"long_affinity", "recent_affinity"})
+    assert any("Long_Affinity" in statement for statement in statements)
+    assert not any("Recent_Affinity" in statement for statement in statements)
+    request["scoring_policy_version"] = descriptor["scoring_policy_version"] = "grounded-balanced-rank.v1"
+    request["input_hash"] = scoring_input_hash(request)
+    old_statements, _ = validate_slate(request, descriptor, needed_features={"recent_affinity"})
+    assert any("Recent_Affinity" in statement for statement in old_statements)
+
+
+def test_undated_views_do_not_enter_recent_affinity():
+    request, descriptor = _request()
+    request["input_policy_version"] = "history-by-recency.v1"
+    request["scoring_policy_version"] = descriptor["scoring_policy_version"] = "grounded-balanced-rank.v2"
+    history = request["hydration"]["history_content"]
+    history.update(selected_post_ids=["9", "10"], fact_count=2, selected_fact_count=2,
+                   post_interactions=[{"post_id": "9", "last_interaction_at": "2026-12-06T00:00:00Z"},
+                                      {"post_id": "10", "last_interaction_at": None}])
+    request["user_facts"] = [_fact("11", "user:7", "Evaluation", "user:7", "viewed", "post:9", 1, 1),
+                             _fact("12", "user:7", "Evaluation", "user:7", "viewed", "post:10", 1, 1)]
+    request["hydration"]["user"]["fact_count"] = 2
+    request["history_content_facts"] = [_fact("13", "content", "Inheritance", "post:9", None, "topic:4", 1, 1),
+                                        _fact("14", "content", "Inheritance", "post:10", None, "topic:3", 1, 1)]
+    request["input_hash"] = scoring_input_hash(request)
+    statements, _ = validate_slate(request, descriptor, needed_features={"recent_affinity", "long_affinity"})
+    engine = IsolatedPeTTaChainer()
+    try:
+        engine.replace(statements)
+        groups = engine.query_many(['(: $p (Recent_Affinity candidate_1 "none") $tv)',
+                                    '(: $p (Long_Affinity candidate_1 "high") $tv)'], steps=1000, timeout_sec=10)
+        assert all(groups)
+        assert "input_fact_14" not in groups[0][0] and "input_fact_14" in groups[1][0]
+    finally:
+        engine.close()
 
 
 def _request():
