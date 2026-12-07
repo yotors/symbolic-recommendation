@@ -13,8 +13,23 @@ import psycopg
 
 from ..integrations.rule_artifacts import RuleArtifacts
 from ..integrations.scoring_receipts import ScoringReceipts
+from ..integrations.scoring_contract import validate_slate
 
 _USER = re.compile(r"[1-9][0-9]*\Z")
+_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _nonfinite(_value):
+    raise ValueError("non-finite JSON number")
 
 
 def handler_for(*, artifacts, receipts, owner, token):
@@ -86,7 +101,29 @@ def handler_for(*, artifacts, receipts, owner, token):
         def do_POST(self):
             if not self.authorized():
                 return
-            self.send_error_json(501, "not_implemented", "Scoring endpoint is not available in the control service")
+            if self.path != "/v1/recommendation/score-slates":
+                return self.send_error_json(404, "not_found", "Endpoint not found")
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                return self.send_error_json(400, "request_validation_failed", "JSON content type required")
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if length < 1:
+                    raise ValueError("missing request body")
+                if length > _MAX_REQUEST_BYTES:
+                    return self.send_error_json(413, "request_too_large", "Request exceeds size limit")
+                request = json.loads(self.rfile.read(length), object_pairs_hook=_object, parse_constant=_nonfinite)
+                if (not isinstance(request, dict) or not isinstance(request.get("rule_library"), dict)
+                        or self.headers.get("Idempotency-Key") != request.get("score_run_id")):
+                    raise ValueError("invalid request identity")
+                artifact = artifacts.get(owner=owner, artifact_id=request["rule_library"].get("artifact_id"))
+                if artifact is None:
+                    return self.send_error_json(503, "rule_library_unavailable", "Rule library unavailable")
+                validate_slate(request, artifact[0])
+            except (ValueError, TypeError, UnicodeDecodeError, OverflowError):
+                return self.send_error_json(400, "request_validation_failed", "Invalid scoring request")
+            except (psycopg.Error, RuntimeError):
+                return self.send_error_json(503, "rule_library_unavailable", "Rule library unavailable")
+            self.send_error_json(501, "not_implemented", "Scoring proof adapter is not yet available")
 
     return Handler
 

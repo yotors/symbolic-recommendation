@@ -53,10 +53,19 @@ authenticated rule-library reads and reader deletion, using
 `SCORER_DATABASE_URL`, `SCORER_SERVICE_OWNER`, `SCORER_SERVICE_TOKEN` (at least
 32 bytes), and a shared random 32-byte `SCORER_DELETION_KEY_HEX`. Its delete
 route is an integration proposal, not yet an agreed Mindplex API. Run behind
-TLS outside loopback. Its scoring POST explicitly returns 501: the v1 fact and
-proof adapter is not implemented. Published artifacts currently require each
+TLS outside loopback. Its scoring POST validates v1 requests but returns 501:
+the complete ranking adapter is not implemented. Grounded proof helpers can
+derive candidate topic/category/format and same/different topic/subcategory pair evidence
+with source fact IDs and original STVs. They do not yet derive history affinity,
+other pair features, or the full champion tournament, and are not a
+production ranking endpoint. Published artifacts currently require each
 active source row to contain the exact full named MeTTa rule statement and a
 matching truth value; backend compatibility must be confirmed before use.
+Checked PeTTa queries disable beam pruning, report expansion and pending-agenda
+counts, and fail closed when the search budget expires. These expansion counts
+and allocated proof IDs are not automatically equivalent to the API's
+`max_derivations`; that diagnostic still needs a defined shared meaning. The
+checked-query integration rejects untested PeTTaChainer source versions.
 
 To run the receipt integration tests, set `RECOMMENDATION_RECEIPT_TEST_DSN` to
 an isolated PostgreSQL test database; the tests create and remove a separate

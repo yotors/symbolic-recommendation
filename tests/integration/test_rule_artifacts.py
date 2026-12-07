@@ -8,9 +8,11 @@ import psycopg
 import pytest
 
 from recommendation.integrations.rule_artifacts import RuleArtifacts
+from recommendation.integrations.rule_hash import scoring_input_hash
 from recommendation.integrations.scoring_receipts import ReaderDeleted
 from recommendation.cli.scoring_control import handler_for
 from recommendation.tests.integration.test_scoring_receipts import store
+from recommendation.tests.integration.test_scoring_contract import _request
 
 
 def test_publish_verified_native_model_is_immutable_and_owner_scoped(store):
@@ -48,9 +50,13 @@ def test_publish_verified_native_model_is_immutable_and_owner_scoped(store):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        def request(method, path, authorized=True):
+        def request(method, path, authorized=True, body=None):
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
-            connection.request(method, path, headers={"Authorization": "Bearer " + token} if authorized else {})
+            headers = {"Authorization": "Bearer " + token} if authorized else {}
+            if body is not None:
+                headers.update({"Content-Type": "application/json", "Idempotency-Key": body["score_run_id"]})
+                body = json.dumps(body)
+            connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             result = response.status, json.loads(response.read())
             connection.close()
@@ -65,7 +71,13 @@ def test_publish_verified_native_model_is_immutable_and_owner_scoped(store):
         with pytest.raises(ReaderDeleted):
             store.reserve(owner="owner", run_id="delete-me", user_id="7", request_hash="h",
                           lease_ms=5000, timeout_ms=10000)
-        assert request("POST", "/v1/recommendation/score-slates")[0] == 501
+        scoring, _ = _request()
+        scoring["rule_library"] = {key: descriptor[key] for key in ("namespace", "version", "artifact_id", "sha256")}
+        scoring["hydration"]["rules"]["fact_count"] = descriptor["rule_count"]
+        scoring["input_hash"] = scoring_input_hash(scoring)
+        assert request("POST", "/v1/recommendation/score-slates", body=scoring)[0] == 501
+        scoring["input_hash"] = "sha256:" + "0" * 64
+        assert request("POST", "/v1/recommendation/score-slates", body=scoring)[0] == 400
     finally:
         server.shutdown()
         server.server_close()
