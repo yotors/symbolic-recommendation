@@ -110,6 +110,37 @@ exhaustion. This is the proposed meaning of the API's `max_derivations`; the
 definition still needs agreement with Mindplex. The
 checked-query integration rejects untested PeTTaChainer source versions.
 
+The first counted global-mining profile is available as a **local experiment**.
+It validates the proposed frozen dataset and hash, represents each labelled
+cell by one discovery witness, runs fpMiner in PeTTa at witness support one,
+and recalibrates every returned rule against the exact labelled cell counts in
+MeTTa. Unknown outcomes never enter the binary counts. The confidence constant
+is 800, matching the existing point-calibration convention; it is not a claim
+of empirically calibrated probabilities or independent readers.
+
+```bash
+python -m recommendation.cli.mine_counted --request counted-request.json \
+  --template existing-serving-model.json --version 1 > mining-result.json
+```
+
+The result includes candidate rules, calibration parameters, lineage, and a
+native-validated versioned runtime bundle. `runtime_bundle.model` can be saved
+as `model.json` and handed to the existing source-row preparation and artifact
+publisher above. Use a previously validated template whose scoring settings
+are appropriate for the deployment: its settings are retained except for the
+content-only feature profile and the point-calibration constant. Zero surviving
+rules produce no bundle. This profile uses global content facts only; it does
+not train the history-aware or pairwise champion.
+
+The runner executes in a disposable process with a local deadline; it is not
+the proposed durable mining-job or artifact-build HTTP API. Distributed
+receipts, cancellation, a bound on process memory, publication bindings,
+evaluation and atomic Mindplex activation remain integration work. Source
+certification and distinct-reader counts are caller attestations and cannot be
+verified from aggregate cells. Before exposing this profile as a service, test
+resource bounds against the full proposed input limits and agree the currently
+provisional profile, bundle and calibration schemas with the backend team.
+
 To run the receipt integration tests, set `RECOMMENDATION_RECEIPT_TEST_DSN` to
 an isolated PostgreSQL test database; the tests create and remove a separate
 schema. Never point them at a production database.

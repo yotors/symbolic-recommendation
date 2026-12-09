@@ -190,7 +190,8 @@ CHAMPION_POINT_FEATURES = (
     "history_topic_count_bucket",
     "recent_topic_count_bucket",
 )
-FEATURE_PROFILES = {"accuracy_detail": CHAMPION_POINT_FEATURES}
+FEATURE_PROFILES = {"accuracy_detail": CHAMPION_POINT_FEATURES,
+                    "mindplex_content": ("topic", "subcategory", "format")}
 
 
 PAIR_ORDERS = {
@@ -1476,7 +1477,9 @@ class Lab(
             "miner_strategy":"petta_conditional_seed_only",
             "aggregation":"weighted",
             "rule_rank":"quality",
-            "feature_profile":"accuracy_detail",
+            "feature_profile":("mindplex_content" if self.serving_only and
+                               values.get("feature_profile") == "mindplex_content"
+                               else "accuracy_detail"),
             "relational_evidence_mode":"disabled",
             "ranking_mode":"pairwise",
             "pairwise_weight":1.0,
