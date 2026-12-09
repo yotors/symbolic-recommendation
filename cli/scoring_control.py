@@ -53,7 +53,8 @@ def _nonfinite(_value):
     raise ValueError("non-finite JSON number")
 
 
-def handler_for(*, artifacts, receipts, owner, token, jobs=None, publication_token=None, mining_template=None, signing_key=None):
+def handler_for(*, artifacts, receipts, owner, token, jobs=None, publication_token=None, mining_template=None,
+                signing_key=None, job_memory_mb=4096):
     if (not isinstance(token, str) or len(token.encode()) < 32 or not owner
             or any(character in token for character in "\r\n")):
         raise ValueError("stable owner and bearer token of at least 32 bytes are required")
@@ -61,7 +62,8 @@ def handler_for(*, artifacts, receipts, owner, token, jobs=None, publication_tok
     if jobs is not None and (not isinstance(publication_token, str) or len(publication_token.encode()) < 32
             or any(character in publication_token for character in "\r\n")
             or hmac.compare_digest(publication_token.encode(), token.encode()) or not isinstance(mining_template, dict)
-            or not isinstance(signing_key, bytes) or len(signing_key) < 32):
+            or not isinstance(signing_key, bytes) or len(signing_key) < 32
+            or type(job_memory_mb) is not int or not 512 <= job_memory_mb <= 16384):
         raise ValueError("publication requires a separate token, frozen template and shared signing key")
     capacity = threading.BoundedSemaphore(1)
 
@@ -150,7 +152,8 @@ def handler_for(*, artifacts, receipts, owner, token, jobs=None, publication_tok
                     raise ValueError("idempotency key mismatch")
                 view = jobs.submit(owner=owner,kind=kind,job_id=job_id,request=request,
                                    duration_ms=request["limits"]["max_duration_ms"],
-                                   context=mining_template if kind == "mining" else None)
+                                   context={"memory_mb":job_memory_mb, **({"template":mining_template}
+                                           if kind == "mining" else {})})
             except InsufficientLabelledData:
                 return self.send_error_json(422, "insufficient_labelled_data", "Insufficient labelled data")
             except JobConflict:
@@ -366,10 +369,11 @@ def main():
             template = json.loads(template_path.read_text(encoding="utf-8"), object_pairs_hook=_object, parse_constant=_nonfinite)
             _verify_model_digest(template)
             signing_key = bytes.fromhex(key_hex)
+            memory_mb = int(os.environ.get("SCORER_JOB_ADDRESS_SPACE_MB", "4096"))
             jobs = PublicationJobs(dsn)
-            dispatcher = JobDispatcher(jobs, owner=owner, signing_key=signing_key)
+            dispatcher = JobDispatcher(jobs, owner=owner, signing_key=signing_key, memory_mb=memory_mb)
             extra = {"jobs":jobs, "publication_token":publication_token,
-                     "mining_template":template, "signing_key":signing_key}
+                     "mining_template":template, "signing_key":signing_key, "job_memory_mb":memory_mb}
         handler = handler_for(artifacts=artifacts, receipts=receipts, owner=owner, token=token, **extra)
     except (ValueError, OSError) as error:
         parser.error(str(error))

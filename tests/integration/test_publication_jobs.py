@@ -136,3 +136,30 @@ def test_deadline_reports_timeout_without_releasing_unconfirmed_worker(jobs):
         jobs.claim(owner='a',kind='mining',job_id='other')
     jobs.retire(owner='a',kind='mining',job_id='timed',attempt=attempt)
     assert jobs.claim(owner='a',kind='mining',job_id='other')
+
+
+def test_recovery_requires_recorded_local_group_to_disappear(jobs):
+    import subprocess
+    import sys
+    from recommendation.integrations.worker_recovery import local_process_scope, recover_local
+    scope=local_process_scope()
+    if scope is None:
+        pytest.skip('requires Linux process identity')
+    jobs.submit(owner='a',kind='mining',job_id='crashed',request={'x':1},duration_ms=10000)
+    attempt=jobs.claim(owner='a',kind='mining',job_id='crashed',lease_ms=100)['attempt']
+    worker=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'],start_new_session=True)
+    try:
+        jobs.register_worker(owner='a',kind='mining',job_id='crashed',attempt=attempt,
+                             process_group=worker.pid,process_scope=scope)
+        time.sleep(.15)
+        assert recover_local(jobs,owner='a')==0
+        jobs.submit(owner='a',kind='mining',job_id='next',request={'x':2},duration_ms=10000)
+        with pytest.raises(JobBusy):
+            jobs.claim(owner='a',kind='mining',job_id='next')
+        worker.terminate(); worker.wait(timeout=5)
+        assert recover_local(jobs,owner='a')==1
+        assert jobs.get(owner='a',kind='mining',job_id='crashed')['state']=='failed'
+        assert jobs.claim(owner='a',kind='mining',job_id='next')
+    finally:
+        if worker.poll() is None:
+            worker.kill(); worker.wait(timeout=5)

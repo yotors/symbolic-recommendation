@@ -45,3 +45,30 @@ def test_timeout_terminates_worker_and_descendant(tmp_path):
         time.sleep(0.05)
     else:
         pytest.fail("timed-out worker left a running child process")
+
+
+def _exhaust_address_space(_request):
+    return {'size': len(bytearray(256 * 1024 * 1024))}
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='resource limits are POSIX-specific')
+def test_worker_address_space_limit_is_enforced():
+    with pytest.raises(WorkerFailure):
+        run_isolated(_exhaust_address_space, {}, timeout_ms=5000,
+                     address_space_bytes=128 * 1024 * 1024)
+    with pytest.raises(ValueError):
+        run_isolated(_success, {'items': []}, timeout_ms=1000, address_space_bytes=0)
+
+
+def _mark_started(request):
+    Path(request['marker']).write_text('started')
+    return {'ok':True}
+
+
+def test_worker_waits_for_fenced_registration(tmp_path):
+    marker=tmp_path/'should-not-start'
+    def reject(_pid):
+        raise RuntimeError('registration failed')
+    with pytest.raises(RuntimeError,match='registration failed'):
+        run_isolated(_mark_started, {'marker':str(marker)}, timeout_ms=5000,on_ready=reject)
+    assert not marker.exists()

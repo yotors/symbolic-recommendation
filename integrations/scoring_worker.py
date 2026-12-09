@@ -19,11 +19,21 @@ class WorkerCleanupIncomplete(WorkerFailure):
     """The worker or its process group could not be confirmed terminated."""
 
 
-def _worker(pipe, function, request):
+def _worker(pipe, function, request, address_space_bytes):
     try:
         if os.name == "posix":
             os.setsid()
+        if address_space_bytes is not None:
+            import resource
+            _, hard = resource.getrlimit(resource.RLIMIT_AS)
+            if hard != resource.RLIM_INFINITY and address_space_bytes > hard:
+                raise ValueError("requested address-space cap exceeds system hard limit")
+            resource.setrlimit(resource.RLIMIT_AS, (address_space_bytes, hard))
         pipe.send_bytes(b"ready")
+        # The supervisor must register the process group before native work
+        # starts. If registration fails, no untracked work can begin.
+        if pipe.recv_bytes(8) != b"go":
+            raise RuntimeError("worker admission was not acknowledged")
         result = rfc8785.dumps(function(request))
         if len(result) > MAX_RESPONSE_BYTES:
             raise ValueError("scoring response exceeds limit")
@@ -46,7 +56,8 @@ def _worker(pipe, function, request):
         pipe.close()
 
 
-def run_isolated(function, request, *, timeout_ms, ensure_active=None, max_timeout_ms=15000):
+def run_isolated(function, request, *, timeout_ms, ensure_active=None, max_timeout_ms=15000,
+                 address_space_bytes=None, on_ready=None):
     """Return a JSON response or terminate the entire worker process group.
 
     The deadline starts before process creation, and cleanup is bounded. The
@@ -55,12 +66,14 @@ def run_isolated(function, request, *, timeout_ms, ensure_active=None, max_timeo
     if (type(max_timeout_ms) is not int or not 1 <= max_timeout_ms <= 300000
             or type(timeout_ms) is not int or not 1 <= timeout_ms <= max_timeout_ms):
         raise ValueError("invalid scoring timeout")
+    if address_space_bytes is not None and (type(address_space_bytes) is not int or address_space_bytes < 1):
+        raise ValueError("invalid worker address-space limit")
     if os.name != "posix":
         raise RuntimeError("isolated scoring requires POSIX process groups")
     deadline = time.monotonic() + timeout_ms / 1000
     ctx = mp.get_context("spawn")
-    receiver, sender = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=_worker, args=(sender, function, request))
+    receiver, sender = ctx.Pipe(duplex=True)
+    process = ctx.Process(target=_worker, args=(sender, function, request, address_space_bytes))
     ready = False
 
     def wait_for_message():
@@ -83,6 +96,9 @@ def run_isolated(function, request, *, timeout_ms, ensure_active=None, max_timeo
             raise WorkerFailure("scoring worker failed during startup") from error
         if not ready:
             raise WorkerFailure("scoring worker failed during startup")
+        if on_ready is not None:
+            on_ready(process.pid)
+        receiver.send_bytes(b"go")
         wait_for_message()
         try:
             response = receiver.recv_bytes(MAX_RESPONSE_BYTES + 2)

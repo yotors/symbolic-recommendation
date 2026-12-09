@@ -14,6 +14,7 @@ from .rule_artifacts import RuleArtifacts, _verify_model_digest
 from .rule_hash import source_facts_hash
 from .scoring_response import POLICY, SERIALIZER
 from .scoring_worker import run_isolated, WorkerFailure, WorkerCleanupIncomplete
+from .worker_recovery import local_process_scope, recover_local
 
 
 def sign_bundle(bundle, key):
@@ -108,7 +109,7 @@ def _select_model(model, bindings, version):
 
 def mining_worker(payload):
     from ..cli.mine_counted import _worker
-    result = _worker(payload['request'],payload['context'],1)['result']
+    result = _worker(payload['request'],payload['context']['template'],1)['result']
     bundle = result['runtime_bundle']
     if bundle is not None:
         # Canonical JSON changes 0.0 to 0; preserve the native model's exact
@@ -133,10 +134,12 @@ def build_worker(payload):
 
 
 class JobDispatcher:
-    def __init__(self, jobs, *, owner, signing_key):
+    def __init__(self, jobs, *, owner, signing_key, memory_mb=4096):
         if not isinstance(signing_key,bytes) or len(signing_key)<32:
             raise ValueError('a shared bundle signing key of at least 32 bytes is required')
-        self.jobs,self.owner,self.key = jobs,owner,signing_key
+        if type(memory_mb) is not int or not 512 <= memory_mb <= 16384:
+            raise ValueError('invalid per-process address-space limit')
+        self.jobs,self.owner,self.key,self.memory_mb = jobs,owner,signing_key,memory_mb
         self.stop_event=threading.Event(); self.thread=None
         self.threads=set(); self.threads_lock=threading.Lock()
         self.local = {kind:threading.BoundedSemaphore(1) for kind in ('mining','build')}
@@ -159,6 +162,7 @@ class JobDispatcher:
     def _loop(self):
         while not self.stop_event.is_set():
             try:
+                recover_local(self.jobs,owner=self.owner)
                 pending=self.jobs.pending(owner=self.owner)
                 for owner,kind,job_id in pending:
                     if owner != self.owner or not self.local[kind].acquire(blocking=False):
@@ -185,12 +189,28 @@ class JobDispatcher:
                 if self.stop_event.is_set():
                     raise JobLeaseLost('dispatcher stopped')
                 self.jobs.renew(owner=owner,kind=kind,job_id=job_id,attempt=attempt)
-            payload={'request':claim['request'],'context':claim['context']}
+            context=claim['context']
+            # Queued jobs accepted before the memory policy retain their template.
+            if kind == 'mining' and isinstance(context,dict) and 'model_sha256' in context:
+                context={'template':context, 'memory_mb':self.memory_mb}
+            if context is None:
+                context={'memory_mb':self.memory_mb}
+            memory_mb=context.get('memory_mb')
+            if type(memory_mb) is not int or not 512 <= memory_mb <= 16384:
+                raise ValueError('invalid frozen worker memory policy')
+            payload={'request':claim['request'],'context':context}
             function=mining_worker
             if kind=='build':
                 payload['key']=self.key.hex(); payload['owner']=owner; function=build_worker
+            scope=local_process_scope()
+            def record(group):
+                if scope is not None:
+                    self.jobs.register_worker(owner=owner,kind=kind,job_id=job_id,attempt=attempt,
+                                              process_group=group,process_scope=scope)
+                active()
             result=run_isolated(function,payload,timeout_ms=min(remaining,300000),
-                                max_timeout_ms=300000,ensure_active=active)
+                                max_timeout_ms=300000,ensure_active=active,on_ready=record,
+                                address_space_bytes=memory_mb * 1024 * 1024)
             if kind=='mining':
                 if result['runtime_bundle'] is not None:
                     result['runtime_bundle']['mining_run_id']=job_id

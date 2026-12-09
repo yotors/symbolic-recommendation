@@ -74,6 +74,8 @@ class PublicationJobs:
                 attempt uuid PRIMARY KEY, owner_id text NOT NULL, kind text NOT NULL, job_id text NOT NULL,
                 FOREIGN KEY (owner_id, kind, job_id) REFERENCES recommendation_jobs(owner_id, kind, job_id))''')
             db.execute('CREATE INDEX IF NOT EXISTS recommendation_job_workers_kind_idx ON recommendation_job_workers(kind)')
+            db.execute("ALTER TABLE recommendation_job_workers ADD COLUMN IF NOT EXISTS process_group bigint")
+            db.execute("ALTER TABLE recommendation_job_workers ADD COLUMN IF NOT EXISTS process_scope text")
 
     @staticmethod
     def _view(row):
@@ -171,6 +173,32 @@ class PublicationJobs:
                 lease_until=LEAST(deadline,clock_timestamp()+%s*interval '1 millisecond')
                 WHERE owner_id=%s AND kind=%s AND job_id=%s''', (attempt,lease_ms,owner,kind,job_id))
             return {'attempt':str(attempt), 'request':row[1], 'deadline_at':_time(row[2]), 'context':row[4], 'remaining_ms':row[5]}
+
+    def register_worker(self, *, owner, kind, job_id, attempt, process_group, process_scope):
+        """Record a ready worker only while its fenced lease is still live."""
+        _identity(owner,kind,job_id)
+        if (type(process_group) is not int or process_group < 1 or not isinstance(process_scope,str)
+                or not process_scope or len(process_scope) > 256):
+            raise ValueError('invalid worker identity')
+        with self._db() as db:
+            row = db.execute('''UPDATE recommendation_job_workers SET process_group=%s,process_scope=%s
+                WHERE attempt=%s AND owner_id=%s AND kind=%s AND job_id=%s AND EXISTS (
+                  SELECT 1 FROM recommendation_jobs j WHERE j.owner_id=%s AND j.kind=%s AND j.job_id=%s
+                    AND j.attempt=%s AND j.state='running' AND j.lease_until>clock_timestamp()
+                    AND j.deadline>clock_timestamp()) RETURNING attempt''',
+                (process_group,process_scope,attempt,owner,kind,job_id,owner,kind,job_id,attempt)).fetchone()
+        if not row:
+            raise JobLeaseLost('worker could not be registered under its lease')
+
+    def recoverable_workers(self, *, owner, process_scope):
+        """Find expired or cancelled local attempts whose process IDs were recorded."""
+        with self._db() as db:
+            return db.execute('''SELECT w.kind,w.job_id,w.attempt,w.process_group
+                FROM recommendation_job_workers w JOIN recommendation_jobs j
+                  ON (j.owner_id,j.kind,j.job_id)=(w.owner_id,w.kind,w.job_id)
+                WHERE w.owner_id=%s AND w.process_scope=%s AND w.process_group IS NOT NULL
+                  AND (j.state IN ('failed','cancelling','cancelled') OR j.lease_until<=clock_timestamp()
+                       OR j.deadline<=clock_timestamp())''', (owner,process_scope)).fetchall()
 
     def renew(self, *, owner, kind, job_id, attempt, lease_ms=5000):
         _identity(owner,kind,job_id)
