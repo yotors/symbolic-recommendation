@@ -123,3 +123,16 @@ def test_first_admission_freezes_runtime_context(jobs):
     jobs.submit(**args,context={'template':'changed'})
     claim=jobs.claim(owner='a',kind='mining',job_id='context')
     assert claim['context']=={'template':'original'}
+
+
+def test_deadline_reports_timeout_without_releasing_unconfirmed_worker(jobs):
+    jobs.submit(owner='a',kind='mining',job_id='timed',request={'x':1},duration_ms=500)
+    attempt=jobs.claim(owner='a',kind='mining',job_id='timed',lease_ms=500)['attempt']
+    time.sleep(.6)
+    expired=jobs.get(owner='a',kind='mining',job_id='timed')
+    assert expired['state']=='failed' and expired['error']['code']=='reasoning_timeout'
+    jobs.submit(owner='a',kind='mining',job_id='other',request={'x':2},duration_ms=5000)
+    with pytest.raises(JobBusy):
+        jobs.claim(owner='a',kind='mining',job_id='other')
+    jobs.retire(owner='a',kind='mining',job_id='timed',attempt=attempt)
+    assert jobs.claim(owner='a',kind='mining',job_id='other')

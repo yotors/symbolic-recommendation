@@ -126,6 +126,12 @@ class PublicationJobs:
     def get(self, *, owner, kind, job_id):
         _identity(owner, kind, job_id)
         with self._db() as db:
+            db.execute('''UPDATE recommendation_jobs SET state='failed',request=NULL,context=NULL,lease_until=NULL,
+                failure=%s,expires_at=clock_timestamp()+interval '24 hours'
+                WHERE owner_id=%s AND kind=%s AND job_id=%s AND state IN ('queued','running')
+                  AND deadline<=clock_timestamp()''',
+                (Jsonb({'code':'reasoning_timeout','message':'Job deadline expired','retryable':False}),
+                 owner,kind,job_id))
             row = db.execute('''SELECT state,deadline,result,failure,identity FROM recommendation_jobs
                 WHERE owner_id=%s AND kind=%s AND job_id=%s''', (owner,kind,job_id)).fetchone()
             return self._view(row)
