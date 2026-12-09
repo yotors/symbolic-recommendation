@@ -132,14 +132,46 @@ content-only feature profile and the point-calibration constant. Zero surviving
 rules produce no bundle. This profile uses global content facts only; it does
 not train the history-aware or pairwise champion.
 
-The runner executes in a disposable process with a local deadline; it is not
-the proposed durable mining-job or artifact-build HTTP API. Distributed
-receipts, cancellation, a bound on process memory, publication bindings,
-evaluation and atomic Mindplex activation remain integration work. Source
-certification and distinct-reader counts are caller attestations and cannot be
-verified from aggregate cells. Before exposing this profile as a service, test
-resource bounds against the full proposed input limits and agree the currently
-provisional profile, bundle and calibration schemas with the backend team.
+The scorer control service can also run the provisional global-mining and
+artifact-build endpoints. In addition to its scorer settings, configure:
+
+- `SCORER_MINING_TEMPLATE`: path to a validated frozen serving-model JSON.
+- `SCORER_PUBLISH_TOKEN`: separate bearer token of at least 32 bytes for mining
+  and publication routes; it must differ from the scoring token.
+- `SCORER_BUNDLE_SIGNING_KEY_HEX`: shared secret of at least 32 random bytes,
+  hex encoded, identical and stable across replicas and restarts.
+
+The service accepts `POST/GET/DELETE /v1/recommendation/mining-jobs` and
+`POST/GET /v1/recommendation/rule-library-builds` (GET and DELETE use the ID
+as the last path component). Requests are frozen and fingerprinted in shared
+PostgreSQL, with a fixed database-clock deadline and owner-scoped identity.
+There is one admitted worker per job kind across replicas. A worker executes
+in a disposable process group; cancellation fences completion immediately and
+returns success only after cleanup. If cleanup is not yet confirmed, DELETE
+returns 503 and the caller can retry. A failed or abandoned worker remains
+quarantined if its process-group termination cannot be confirmed; an operator
+must investigate it before capacity can be released. Queued jobs can be picked
+up after a service restart; automatic takeover of an unconfirmed running worker
+is deliberately disabled.
+
+The `recommendation-counted-bundle.v1` HTTP bundle carries `model_json` as a
+string to preserve the scorer model's numeric representation. The service signs
+it with HMAC-SHA256 and requires a valid signature and matching dataset/run
+lineage on build. Decode `model_json` to obtain the provisional version-1 model, then use the
+source-row preparation command above. The backend assigns the final version
+and fact IDs, marks the intended rows active, and hydrates the STVs through
+PostgreSQL REAL before hashing them. In this initial profile each binding's
+`candidate_id` and `rule_id` are the same compiled rule ID. Source rows must
+have matching one-to-one bindings. Artifact insertion and successful build
+receipt commit together after a live-lease check. Reusing an owner/version for
+different package content fails. The HMAC key must be retained for as long as a
+bundle may be rebuilt; key rotation and artifact cleanup are not automated.
+
+Source certification and distinct-reader counts remain caller attestations.
+A process memory limit, capacity testing at the full proposed input ceilings,
+held-out challenger evaluation, and Mindplex's atomic active-version binding and
+promotion remain integration work. Agree the provisional profile, signed bundle
+schema and calibration policy with the backend before enabling the service.
 
 To run the receipt integration tests, set `RECOMMENDATION_RECEIPT_TEST_DSN` to
 an isolated PostgreSQL test database; the tests create and remove a separate

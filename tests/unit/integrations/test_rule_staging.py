@@ -34,3 +34,16 @@ def test_staging_rows_preserve_rule_ctv_and_require_a_valid_model_digest():
     stored["stvStrength"] = 0.81
     with pytest.raises(ValueError, match="does not match"):
         _verify_sources(model, [stored], 3)
+
+
+def test_source_ctv_survives_canonical_number_spelling():
+    statement = ('(: mined_1 (Implication (Topic $x "topic:3") (Engagement $x "click")) '
+                 '(CTV (STV 1.0 0.5) (STV 0.0 1.0)))')
+    model = {'source_rule_version': 1, 'point_rules': [{'id':'mined_1', 'strength':1,
+             'confidence':0.5, 'negative_strength':0, 'negative_confidence':1}], 'pair_rules':[],
+             'compiled_point_rules':[statement], 'compiled_pair_rules':[]}
+    row = {'subject':'mined_1', 'object':statement, 'stvStrength':1.0, 'stvConfidence':0.5}
+    _verify_sources(model, [row], 1)
+    model['point_rules'][0]['negative_strength'] = .1
+    with pytest.raises(ValueError, match='CTV'):
+        _verify_sources(model, [row], 1)

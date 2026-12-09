@@ -15,6 +15,9 @@ import rfc8785
 from .rule_hash import source_facts_hash
 
 _TOKEN = re.compile(r"[A-Za-z0-9._:-]{1,200}\Z")
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_CTV_TAIL = re.compile(rf"\(CTV\s+\(STV\s+({_NUMBER})\s+({_NUMBER})\)\s+"
+                       rf"\(STV\s+({_NUMBER})\s+({_NUMBER})\)\)\)\Z")
 
 
 def _same_database_real(left, right):
@@ -52,9 +55,12 @@ def _verify_sources(model, rows, version):
             raise ValueError("invalid or duplicate compiled rule ID")
         negative_strength = 0.5 if pair and "proof_strength" in rule else rule.get("negative_strength")
         negative_confidence = 0.0 if pair and "proof_strength" in rule else rule.get("negative_confidence")
-        ctv = (f"(CTV (STV {strength} {confidence}) "
-               f"(STV {negative_strength} {negative_confidence}))")
-        if not source.startswith(f"(: {identifier} ") or not source.endswith(f" {ctv})"):
+        ctv = _CTV_TAIL.search(source)
+        metadata = (strength, confidence, negative_strength, negative_confidence)
+        if (not source.startswith(f"(: {identifier} ") or ctv is None
+                or any(type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
+                       for value in metadata)
+                or tuple(map(float, ctv.groups())) != tuple(map(float, metadata))):
             raise ValueError("compiled rule ID or CTV does not match its metadata")
         expected[identifier] = (source, strength, confidence)
     if len(expected) != len(rows):
@@ -129,9 +135,11 @@ class RuleArtifacts:
                 )
             """)
 
-    def publish(self, *, owner, rows, version, model, serializer_version,
-                scoring_policy_version, requires_history_content=True):
-        if (not isinstance(owner, str) or not owner or not isinstance(model, dict) or not isinstance(rows, list)
+    @staticmethod
+    def prepare(*, rows, version, model, serializer_version, scoring_policy_version,
+                requires_history_content=True, provenance=None, bindings=None):
+        """Build and validate a package without mutating durable storage."""
+        if (not isinstance(model, dict) or not isinstance(rows, list)
                 or not isinstance(serializer_version, str) or not _TOKEN.fullmatch(serializer_version)
                 or not isinstance(scoring_policy_version, str) or not _TOKEN.fullmatch(scoring_policy_version)
                 or requires_history_content is not True):
@@ -150,14 +158,51 @@ class RuleArtifacts:
                     "serializer_version": serializer_version,
                     "scoring_policy_version": scoring_policy_version}
         package = {"metadata": metadata, "model": model}
+        if provenance is not None or bindings is not None:
+            if not isinstance(provenance, dict) or not isinstance(bindings, list):
+                raise ValueError("invalid publication provenance or bindings")
+            package["provenance"] = deepcopy(provenance)
+            package["bindings"] = deepcopy(bindings)
         sha = hashlib.sha256(rfc8785.dumps(package)).hexdigest()
         artifact_id = "sha256-" + sha
         descriptor = {**metadata, "artifact_id": artifact_id, "sha256": "sha256:" + sha, "status": "ready"}
+        return descriptor, package
+
+    @staticmethod
+    def insert_prepared(db, *, owner, descriptor, package, enforce_version=False):
+        """Atomically persist a verified package in the caller's transaction."""
+        if not isinstance(owner, str) or not owner or not isinstance(package, dict):
+            raise ValueError("invalid artifact owner or package")
+        digest = "sha256:" + hashlib.sha256(rfc8785.dumps(package)).hexdigest()
+        expected = {**package["metadata"], "artifact_id": "sha256-" + digest[7:],
+                    "sha256": digest, "status": "ready"}
+        if descriptor != expected:
+            raise ValueError("artifact package digest mismatch")
+        if enforce_version:
+            version = descriptor["version"]
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"artifact:{owner}:{version}",))
+            existing = db.execute("""SELECT artifact_id FROM scoring_rule_artifacts
+                WHERE owner_id=%s AND descriptor->>'version'=%s""", (owner, str(version))).fetchall()
+            if any(row[0] != descriptor["artifact_id"] for row in existing):
+                raise ValueError("artifact_conflict")
+        inserted = db.execute("""INSERT INTO scoring_rule_artifacts (owner_id,artifact_id,descriptor,package)
+            VALUES (%s,%s,%s,%s) ON CONFLICT (owner_id,artifact_id) DO NOTHING RETURNING artifact_id""",
+            (owner, descriptor["artifact_id"], Jsonb(descriptor), Jsonb(package))).fetchone()
+        if not inserted:
+            existing = db.execute("""SELECT descriptor,package FROM scoring_rule_artifacts
+                WHERE owner_id=%s AND artifact_id=%s""", (owner,descriptor["artifact_id"])).fetchone()
+            if not existing or existing[0] != descriptor or existing[1] != package:
+                raise RuntimeError("stored artifact content mismatch")
+
+    def publish(self, *, owner, rows, version, model, serializer_version,
+                scoring_policy_version, requires_history_content=True):
+        if not isinstance(owner, str) or not owner:
+            raise ValueError("invalid artifact owner")
+        descriptor, package = self.prepare(rows=rows, version=version, model=model,
+            serializer_version=serializer_version, scoring_policy_version=scoring_policy_version,
+            requires_history_content=requires_history_content)
         with psycopg.connect(self.dsn, connect_timeout=2) as db:
-            db.execute("""
-                INSERT INTO scoring_rule_artifacts (owner_id, artifact_id, descriptor, package)
-                VALUES (%s, %s, %s, %s) ON CONFLICT (owner_id, artifact_id) DO NOTHING
-            """, (owner, artifact_id, Jsonb(descriptor), Jsonb(package)))
+            self.insert_prepared(db, owner=owner, descriptor=descriptor, package=package)
         return descriptor
 
     def get(self, *, owner, artifact_id):

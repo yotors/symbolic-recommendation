@@ -19,6 +19,10 @@ _FEATURES = ('format', 'topic', 'subcategory')
 _TOKEN = re.compile(r'[A-Za-z0-9._:-]{1,200}\Z')
 
 
+class InsufficientLabelledData(ValueError):
+    pass
+
+
 def _object(value, keys, name):
     if not isinstance(value, dict) or set(value) != set(keys):
         raise ValueError(f'invalid {name} fields')
@@ -108,13 +112,16 @@ def validate_request(request):
         seen.add(key)
         for field in ('opportunities', 'opened', 'not_opened', 'unknown', 'distinct_readers'):
             _count(cell[field], 20000, field)
-        if (cell['opportunities'] != cell['opened'] + cell['not_opened'] + cell['unknown']
-                or not 10 <= cell['distinct_readers'] <= cell['opened'] + cell['not_opened']):
-            raise ValueError('invalid cell counts or reader threshold')
+        if cell['opportunities'] != cell['opened'] + cell['not_opened'] + cell['unknown']:
+            raise ValueError('invalid cell counts')
+        if not 10 <= cell['distinct_readers'] <= cell['opened'] + cell['not_opened']:
+            raise InsufficientLabelledData('insufficient distinct labelled readers')
         total += cell['opportunities']; opened += cell['opened']
         negatives += cell['not_opened']; unknown += cell['unknown']
-    if total > 20000 or not opened or not negatives:
-        raise ValueError('insufficient labelled data or opportunity limit exceeded')
+    if total > 20000:
+        raise ValueError('opportunity limit exceeded')
+    if not opened or not negatives:
+        raise InsufficientLabelledData('both labelled classes are required')
     return {'labelled_opportunities': opened + negatives, 'opened': opened,
             'not_opened': negatives, 'unknown_excluded': unknown}
 

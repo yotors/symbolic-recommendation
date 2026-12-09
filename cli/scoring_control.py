@@ -23,6 +23,9 @@ from ..integrations.scoring_response import SUPPORTED_POLICIES, SERIALIZER, scor
 from ..integrations.checked_query import ProofBudgetExceeded
 from ..integrations.grounded_proofs import ProofSearchExhausted
 from ..integrations.scoring_worker import WorkerFailure
+from ..integrations.publication_jobs import PublicationJobs, JobBusy, JobConflict
+from ..integrations.publication_service import JobDispatcher, validate_build
+from ..integrations.counted_mining import (InsufficientLabelledData, validate_request as validate_mining_request)
 
 _USER = re.compile(r"[1-9][0-9]*\Z")
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
@@ -50,11 +53,16 @@ def _nonfinite(_value):
     raise ValueError("non-finite JSON number")
 
 
-def handler_for(*, artifacts, receipts, owner, token):
+def handler_for(*, artifacts, receipts, owner, token, jobs=None, publication_token=None, mining_template=None, signing_key=None):
     if (not isinstance(token, str) or len(token.encode()) < 32 or not owner
             or any(character in token for character in "\r\n")):
         raise ValueError("stable owner and bearer token of at least 32 bytes are required")
 
+    if jobs is not None and (not isinstance(publication_token, str) or len(publication_token.encode()) < 32
+            or any(character in publication_token for character in "\r\n")
+            or hmac.compare_digest(publication_token.encode(), token.encode()) or not isinstance(mining_template, dict)
+            or not isinstance(signing_key, bytes) or len(signing_key) < 32):
+        raise ValueError("publication requires a separate token, frozen template and shared signing key")
     capacity = threading.BoundedSemaphore(1)
 
     class Handler(BaseHTTPRequestHandler):
@@ -73,9 +81,10 @@ def handler_for(*, artifacts, receipts, owner, token):
             self.end_headers()
             self.wfile.write(data)
 
-        def authorized(self):
+        def authorized(self, *, publication=False):
             supplied = self.headers.get("Authorization", "")
-            if not hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
+            required = publication_token if publication and jobs is not None else token
+            if not hmac.compare_digest(supplied.encode(), f"Bearer {required}".encode()):
                 self.send_error_json(401, "unauthorized", "Authentication failed")
                 return False
             return True
@@ -86,9 +95,81 @@ def handler_for(*, artifacts, receipts, owner, token):
                 request_id = uuid.uuid4().hex
             self.send_json(status, {"error": {"code": code, "message": message, "request_id": request_id}})
 
+        @staticmethod
+        def job_path(path):
+            for prefix, kind in (("/v1/recommendation/mining-jobs/", "mining"),
+                                 ("/v1/recommendation/rule-library-builds/", "build")):
+                if path.path.startswith(prefix) and not path.query:
+                    return kind, path.path[len(prefix):]
+            return None
+
+        def job_response(self, kind, job_id, view):
+            state = view["state"]
+            if state == "cancelled":
+                return {"contract_version":"mindplex-mining.v1", "mining_run_id":job_id,
+                        "state":"cancelled", "result":None, "error":None}
+            identity = view["identity"] or {}
+            if kind == "mining":
+                return {**identity, "state":"running" if state == "cancelling" else state,
+                        "deadline_at":view["deadline_at"], "result":view["result"], "error":view["error"]}
+            return {**identity, "state":state, "deadline_at":view["deadline_at"],
+                    "descriptor":view["result"], "error":view["error"]}
+
+        def read_job(self, kind, job_id):
+            if jobs is None:
+                return self.send_error_json(503, "capacity_exceeded", "Job service is not configured")
+            try:
+                view = jobs.get(owner=owner, kind=kind, job_id=job_id)
+            except ValueError:
+                return self.send_error_json(400, "request_validation_failed", "Invalid job ID")
+            except (psycopg.Error, RuntimeError):
+                return self.send_error_json(503, "database_unavailable", "Job storage unavailable")
+            if view is None:
+                return self.send_error_json(404, "not_found", "Job not found")
+            return self.send_json(200, self.job_response(kind, job_id, view))
+
+        def submit_job(self, kind):
+            if jobs is None:
+                return self.send_error_json(503, "capacity_exceeded", "Job service is not configured")
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                return self.send_error_json(400, "request_validation_failed", "JSON content type required")
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if length > _MAX_REQUEST_BYTES:
+                    return self.send_error_json(413, "request_too_large", "Request exceeds size limit")
+                if length < 1:
+                    raise ValueError("empty body")
+                request = json.loads(self.rfile.read(length), object_pairs_hook=_object, parse_constant=_nonfinite)
+                if kind == "mining":
+                    validate_mining_request(request)
+                    job_id = request["mining_run_id"]
+                else:
+                    validate_build(request, signing_key, owner)
+                    job_id = request["publication_id"]
+                if self.headers.get("Idempotency-Key") != job_id:
+                    raise ValueError("idempotency key mismatch")
+                view = jobs.submit(owner=owner,kind=kind,job_id=job_id,request=request,
+                                   duration_ms=request["limits"]["max_duration_ms"],
+                                   context=mining_template if kind == "mining" else None)
+            except InsufficientLabelledData:
+                return self.send_error_json(422, "insufficient_labelled_data", "Insufficient labelled data")
+            except JobConflict:
+                return self.send_error_json(409, "idempotency_conflict", "Job ID belongs to another request")
+            except JobBusy:
+                return self.send_error_json(429, "capacity_exceeded", "Job admission capacity occupied")
+            except (ValueError, TypeError, KeyError, UnicodeDecodeError, OverflowError):
+                return self.send_error_json(400, "request_validation_failed", "Invalid job request")
+            except (psycopg.Error, RuntimeError):
+                return self.send_error_json(503, "database_unavailable", "Job storage unavailable")
+            status = 202 if view["state"] in ("queued", "running", "cancelling") else 200
+            return self.send_json(status, self.job_response(kind, job_id, view))
+
         def do_GET(self):
-            if not self.authorized():
+            job = self.job_path(urlsplit(self.path))
+            if not self.authorized(publication=job is not None):
                 return
+            if job is not None:
+                return self.read_job(*job)
             prefix = "/v1/recommendation/rule-libraries/"
             path = urlsplit(self.path)
             if path.path.startswith(_ERASURE_PREFIX):
@@ -144,8 +225,27 @@ def handler_for(*, artifacts, receipts, owner, token):
             self.send_json(200 if result["state"] == "completed" else 202, result)
 
         def do_DELETE(self):
-            if not self.authorized():
+            job = self.job_path(urlsplit(self.path))
+            if not self.authorized(publication=job is not None):
                 return
+            if job is not None:
+                if job[0] != "mining":
+                    return self.send_error_json(404, "not_found", "Endpoint not found")
+                if jobs is None:
+                    return self.send_error_json(503, "capacity_exceeded", "Job service is not configured")
+                try:
+                    state = jobs.cancel(owner=owner, job_id=job[1])
+                    deadline = time.monotonic() + 3
+                    while state == "cancelling" and time.monotonic() < deadline:
+                        time.sleep(.05)
+                        state = jobs.get(owner=owner,kind="mining",job_id=job[1])["state"]
+                    if state != "cancelled":
+                        return self.send_error_json(503, "operation_in_progress", "Worker cleanup is pending")
+                    return self.send_json(200, self.job_response("mining",job[1],{"state":"cancelled"}))
+                except ValueError:
+                    return self.send_error_json(400, "request_validation_failed", "Invalid job ID")
+                except (psycopg.Error, RuntimeError):
+                    return self.send_error_json(503, "database_unavailable", "Job storage unavailable")
             prefix = "/v1/recommendation/users/"
             path = urlsplit(self.path)
             user = path.path[len(prefix):] if path.path.startswith(prefix) else ""
@@ -160,8 +260,12 @@ def handler_for(*, artifacts, receipts, owner, token):
 
         def do_POST(self):
             started = time.monotonic()
-            if not self.authorized():
+            job_kind = {"/v1/recommendation/mining-jobs":"mining",
+                        "/v1/recommendation/rule-library-builds":"build"}.get(self.path)
+            if not self.authorized(publication=job_kind is not None):
                 return
+            if job_kind is not None:
+                return self.submit_job(job_kind)
             if self.path != "/v1/recommendation/score-slates":
                 return self.send_error_json(404, "not_found", "Endpoint not found")
             if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
@@ -246,16 +350,42 @@ def main():
         deletion_key = bytes.fromhex(os.environ.get("SCORER_DELETION_KEY_HEX", ""))
         receipts = ScoringReceipts(dsn, deletion_key=deletion_key)
         artifacts = RuleArtifacts(dsn)
-        handler = handler_for(artifacts=artifacts, receipts=receipts, owner=owner, token=token)
-    except ValueError as error:
+        publication_settings = [os.environ.get(name, "") for name in
+            ("SCORER_MINING_TEMPLATE", "SCORER_PUBLISH_TOKEN", "SCORER_BUNDLE_SIGNING_KEY_HEX")]
+        jobs = dispatcher = None
+        extra = {}
+        if any(publication_settings):
+            if not all(publication_settings):
+                raise ValueError("publication configuration is incomplete")
+            from pathlib import Path
+            from ..integrations.rule_artifacts import _verify_model_digest
+            path, publication_token, key_hex = publication_settings
+            template_path = Path(path)
+            if template_path.stat().st_size > 16 * 1024 * 1024:
+                raise ValueError("mining template exceeds size limit")
+            template = json.loads(template_path.read_text(encoding="utf-8"), object_pairs_hook=_object, parse_constant=_nonfinite)
+            _verify_model_digest(template)
+            signing_key = bytes.fromhex(key_hex)
+            jobs = PublicationJobs(dsn)
+            dispatcher = JobDispatcher(jobs, owner=owner, signing_key=signing_key)
+            extra = {"jobs":jobs, "publication_token":publication_token,
+                     "mining_template":template, "signing_key":signing_key}
+        handler = handler_for(artifacts=artifacts, receipts=receipts, owner=owner, token=token, **extra)
+    except (ValueError, OSError) as error:
         parser.error(str(error))
     receipts.initialize()
     artifacts.initialize()
+    if jobs is not None:
+        jobs.initialize()
     server = ThreadingHTTPServer((args.host, args.port), handler)
+    if dispatcher is not None:
+        dispatcher.start()
     try:
         server.serve_forever()
     finally:
         server.server_close()
+        if dispatcher is not None:
+            dispatcher.stop()
 
 
 if __name__ == "__main__":

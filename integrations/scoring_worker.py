@@ -46,13 +46,14 @@ def _worker(pipe, function, request):
         pipe.close()
 
 
-def run_isolated(function, request, *, timeout_ms, ensure_active=None):
+def run_isolated(function, request, *, timeout_ms, ensure_active=None, max_timeout_ms=15000):
     """Return a JSON response or terminate the entire worker process group.
 
     The deadline starts before process creation, and cleanup is bounded. The
     worker is intentionally disposable; no user workspace is reused.
     """
-    if type(timeout_ms) is not int or not 1 <= timeout_ms <= 15000:
+    if (type(max_timeout_ms) is not int or not 1 <= max_timeout_ms <= 300000
+            or type(timeout_ms) is not int or not 1 <= timeout_ms <= max_timeout_ms):
         raise ValueError("invalid scoring timeout")
     if os.name != "posix":
         raise RuntimeError("isolated scoring requires POSIX process groups")
@@ -103,14 +104,18 @@ def run_isolated(function, request, *, timeout_ms, ensure_active=None):
         sender.close()
         if process.pid is not None:
             kill_error = None
-            if ready and os.name == "posix":
+            group_exists = False
+            if os.name == "posix":
                 try:
+                    # The child creates a session before reporting readiness.
+                    # Try its group even if the ready message was lost.
                     os.killpg(process.pid, signal.SIGKILL)
+                    group_exists = True
                 except ProcessLookupError:
                     pass
                 except OSError as error:
                     kill_error = error
-            elif process.is_alive():
+            if not group_exists and process.is_alive():
                 try:
                     process.kill()
                 except OSError as error:
@@ -118,3 +123,15 @@ def run_isolated(function, request, *, timeout_ms, ensure_active=None):
             process.join(1)
             if process.is_alive() or kill_error is not None:
                 raise WorkerCleanupIncomplete("scoring worker could not be terminated") from kill_error
+            if group_exists:
+                cleanup_deadline = time.monotonic() + 1
+                while True:
+                    try:
+                        os.killpg(process.pid, 0)
+                    except ProcessLookupError:
+                        break
+                    except OSError as error:
+                        raise WorkerCleanupIncomplete("worker group cleanup could not be confirmed") from error
+                    if time.monotonic() >= cleanup_deadline:
+                        raise WorkerCleanupIncomplete("worker process group is still present")
+                    time.sleep(.02)
