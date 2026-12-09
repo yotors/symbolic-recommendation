@@ -68,7 +68,7 @@ def wait_terminal(service,path,timeout=100):
     raise AssertionError('job did not complete')
 
 
-def test_real_mining_signed_bundle_and_atomic_build(service):
+def test_real_mining_signed_bundle_and_atomic_build(service, tmp_path):
     req=mining_request(); req['mining_run_id']='native-mining-http'
     status, value=call(service,'POST','/v1/recommendation/mining-jobs',req,key=req['mining_run_id'])
     assert status==202 and value['state'] in ('queued','running')
@@ -144,6 +144,49 @@ def test_real_mining_signed_bundle_and_atomic_build(service):
     assert call(service,'POST','/v1/recommendation/rule-library-builds',competing,key='build-conflict')[0]==202
     conflict=wait_terminal(service,'/v1/recommendation/rule-library-builds/build-conflict')
     assert conflict['state']=='failed' and conflict['error']['code']=='artifact_conflict'
+    second_row['ruleVersion']=8
+    challenger=copy.deepcopy(competing)
+    challenger['publication_id']='build-challenger'
+    challenger['rule_library']['version']=8
+    challenger['rule_rows']=[second_row]
+    challenger['source_facts_hash']=source_facts_hash([second_row],version=8,count=1)
+    assert call(service,'POST','/v1/recommendation/rule-library-builds',challenger,key='build-challenger')[0]==202
+    challenger_result=wait_terminal(service,'/v1/recommendation/rule-library-builds/build-challenger')
+    assert challenger_result['state']=='succeeded', challenger_result
+    from recommendation.evaluation.heldout_slates import evaluate
+    from recommendation.cli.evaluate_challenger import ScorerClient
+    from recommendation.tests.integration.test_mindplex_facts import _fact
+    evaluation_request=copy.deepcopy(score)
+    evaluation_request['candidate_post_ids']=['1','2']
+    evaluation_request['candidate_content_facts'].append(
+        _fact('3','content','Inheritance','post:2',None,'topic:2',1,1))
+    evaluation_request['hydration']['candidate_content']['fact_count']=2
+    manifest={'schema_version':'mindplex-heldout-slates.v1','evaluation_id':'actual-petta-comparison',
+        'training_frozen_at':'2026-12-06T00:00:00Z','evaluation_start':'2026-12-08T00:00:00Z',
+        'evaluation_end':'2026-12-09T00:00:00Z','outcomes_settled_at':'2026-12-10T00:00:00Z',
+        'outcome_policy_version':'certified-open.v1','negative_labels_certified':True,
+        'slates':[{'impression_id':'actual-slate',
+        'observed_at':'2026-12-08T12:00:00Z','snapshot_recorded_at':'2026-12-08T11:59:00Z',
+        'request':evaluation_request,'outcomes':{'1':'opened','2':'not_opened'},
+        'rule_hydration':{'incumbent':copy.deepcopy(score['hydration']['rules']),
+                          'challenger':copy.deepcopy(score['hydration']['rules'])}}]}
+    scorer=ScorerClient('http://127.0.0.1:'+str(service[0]),'local-scoring-service-token-32-bytes-test')
+    comparison=evaluate(manifest,scorer.library(descriptor['artifact_id']),
+        scorer.library(challenger_result['descriptor']['artifact_id']),scorer.score)
+    assert comparison['auc_impressions']==1 and comparison['promotion_decision']=='not_made'
+    assert 0 <= comparison['incumbent_macro_auc'] <= 1
+    assert 0 <= comparison['challenger_macro_auc'] <= 1
+    import os
+    import subprocess
+    import sys
+    manifest_path=tmp_path/'heldout.json'; manifest_path.write_text(json.dumps(manifest))
+    cli=subprocess.run([sys.executable,'-m','recommendation.cli.evaluate_challenger',
+        '--manifest',str(manifest_path),'--scorer-url','http://127.0.0.1:'+str(service[0]),
+        '--incumbent',descriptor['artifact_id'],'--challenger',challenger_result['descriptor']['artifact_id']],
+        env={**os.environ,'SCORER_SERVICE_TOKEN':'local-scoring-service-token-32-bytes-test'},
+        capture_output=True,text=True,timeout=30)
+    assert cli.returncode==0, cli.stderr
+    assert json.loads(cli.stdout)==comparison
 
 
 def test_cancel_during_native_execution_fences_and_replays(service):

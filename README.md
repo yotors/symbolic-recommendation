@@ -140,19 +140,25 @@ artifact-build endpoints. In addition to its scorer settings, configure:
   and publication routes; it must differ from the scoring token.
 - `SCORER_BUNDLE_SIGNING_KEY_HEX`: shared secret of at least 32 random bytes,
   hex encoded, identical and stable across replicas and restarts.
+- `SCORER_JOB_ADDRESS_SPACE_MB`: per-process virtual address-space cap, 512 to
+  16384 MiB, default 4096. Children inherit the cap; it is not a combined RSS
+  limit for the whole process tree. Use a container/cgroup limit as well.
 
 The service accepts `POST/GET/DELETE /v1/recommendation/mining-jobs` and
 `POST/GET /v1/recommendation/rule-library-builds` (GET and DELETE use the ID
 as the last path component). Requests are frozen and fingerprinted in shared
 PostgreSQL, with a fixed database-clock deadline and owner-scoped identity.
-There is one admitted worker per job kind across replicas. A worker executes
-in a disposable process group; cancellation fences completion immediately and
+There is one admitted worker per job kind across replicas. A worker waits for
+its process group to be registered before native work begins, then executes in
+that disposable group; cancellation fences completion immediately and
 returns success only after cleanup. If cleanup is not yet confirmed, DELETE
 returns 503 and the caller can retry. A failed or abandoned worker remains
 quarantined if its process-group termination cannot be confirmed; an operator
 must investigate it before capacity can be released. Queued jobs can be picked
-up after a service restart; automatic takeover of an unconfirmed running worker
-is deliberately disabled.
+up after a service restart. On Linux, a recorded expired worker can be retired
+automatically only when its process group is confirmed absent in the same boot
+and PID namespace. Other abandoned attempts remain quarantined; a lease expiry
+alone never permits a replacement worker.
 
 The `recommendation-counted-bundle.v1` HTTP bundle carries `model_json` as a
 string to preserve the scorer model's numeric representation. The service signs
@@ -168,10 +174,33 @@ different package content fails. The HMAC key must be retained for as long as a
 bundle may be rebuilt; key rotation and artifact cleanup are not automated.
 
 Source certification and distinct-reader counts remain caller attestations.
-A process memory limit, capacity testing at the full proposed input ceilings,
-held-out challenger evaluation, and Mindplex's atomic active-version binding and
-promotion remain integration work. Agree the provisional profile, signed bundle
-schema and calibration policy with the backend before enabling the service.
+An aggregate container memory limit, capacity testing at the full proposed
+input ceilings, Mindplex's historical-snapshot adapter, and its atomic
+active-version binding and promotion remain integration work. Agree the
+provisional profile, signed bundle schema and calibration policy with the
+backend before enabling the service.
+
+To compare two prepared artifacts without changing the active version:
+
+```bash
+python -m recommendation.cli.evaluate_challenger \
+  --manifest heldout-slates.json --scorer-url http://127.0.0.1:7072 \
+  --incumbent sha256-... --challenger sha256-...
+```
+
+`SCORER_SERVICE_TOKEN` authenticates these calls. The `mindplex-heldout-slates.v1`
+manifest contains an evaluation ID, training freeze and evaluation-window times,
+a 24-hour settled-outcome cutoff, a versioned outcome policy, an explicit
+`negative_labels_certified: true` attestation, and `slates`. Each
+slate records an impression ID, observation and snapshot-recording times, the
+complete pre-exposure scoring request, a `rule_hydration` object containing the
+actual pinned rule-read metadata for each artifact, and an `outcomes` map from
+every candidate ID to `opened`, `not_opened`, or `unknown`. The comparison submits identical
+facts and candidates to both artifacts and reports macro impression AUC, proof
+coverage, labelled counts and exclusions. AUC compares the returned scores and
+counts ties as half; these scores are not asserted to be probabilities. It makes
+no promotion decision. Chronology and outcome certification are caller attestations; hashes cannot
+prove that a snapshot actually existed before its impression.
 
 To run the receipt integration tests, set `RECOMMENDATION_RECEIPT_TEST_DSN` to
 an isolated PostgreSQL test database; the tests create and remove a separate
